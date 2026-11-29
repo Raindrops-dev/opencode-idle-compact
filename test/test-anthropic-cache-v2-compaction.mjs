@@ -12,6 +12,7 @@ import plugin, { sizeTokens } from "../index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (ok, ms = 5000) => { for (const end = Date.now() + ms; !ok() && Date.now() < end;) await sleep(10); }; // bounded poll, not a guessed duration
 const dir = mkdtempSync(join(tmpdir(), "cache-compaction-"));
 const MIN = 60_000;
 const NATIVE = "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK";
@@ -145,9 +146,9 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
       { storage, parents: scope === "child" ? { measured: "parent" } : {} });
     await turn(h, "measured", model, body(10, { breakpoints: scope === "warm" }),
       scope === "child" ? { "x-parent-session-id": "parent" } : {}, response);
-    await sleep(20);
+    await until(() => storage.map.get("idle/measured")?.tokens === 100000);
     const savedTokens = storage.map.get("idle/measured")?.tokens;
-    await sleep(150);
+    await until(() => h.log().includes('"event":"compact.idle"'));
     assert.deepEqual(h.compacted, [{ sessionID: "measured", delivery: "queue" }], `${scope}: small estimate + usage at compactMinTokens -> compacted`);
     assert.equal(savedTokens, 100000, `${scope}: usage including reply persists even when estimate is below threshold`);
     assert.match(h.log(), new RegExp(`"compact.idle"[^\\n]*"scope":"${scope}"`));
@@ -163,12 +164,12 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
       { storage, parents: { late: "parent" }, waitFor: () => busy, idleAt: { late: () => idleSince } });
     const response = new Response(new ReadableStream({ start(c) { controller = c; } }));
     await turn(h, "late", "acme/messages-pro", body(10), { "x-parent-session-id": "parent" }, response);
-    await sleep(130);
+    await until(() => h.log().includes('"reason":"below compactMinTokens"'));
     assert.match(h.log(), /"compact.skip"[^\n]*"sessionID":"late"[^\n]*"reason":"below compactMinTokens"/, "child timer fired before usage arrived");
     assert.equal(storage.map.has("idle/late"), false, "below-threshold child deadline was dropped");
     controller.enqueue(new TextEncoder().encode(JSON.stringify({ usage: { input_tokens: 99000, output_tokens: 1000 } })));
     controller.close();
-    await sleep(30);
+    await until(() => storage.map.get("idle/late")?.tokens === 100000);
     assert.equal(storage.map.get("idle/late")?.tokens, 100000, "late usage lifts child to compactMinTokens");
     assert.ok(storage.map.get("idle/late")?.due <= Date.now(), "late usage keeps the elapsed deadline");
     assert.equal(h.compacted.length, 0, "late usage cannot compact a still-busy child");
@@ -176,7 +177,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     release();
     await sleep(30);
     assert.equal(h.compacted.length, 0, "late usage still respects the quiet period after idle");
-    await sleep(100);
+    await until(() => h.log().includes('"event":"compact.idle"') && !storage.map.has("idle/late"));
     assert.deepEqual(h.compacted, [{ sessionID: "late", id: idleCompactID("late", idleSince), delivery: "queue" }], "child: timer skipped small estimate, then late usage -> compacted");
     assert.match(h.log(), /"reason":"busy: quiet period from time.idle"/);
     assert.equal(storage.map.has("idle/late"), false, "late child compaction removes the deadline");
@@ -186,7 +187,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     const storage = fakeStorage();
     const h = await harness({ debug: true, warmAfterMinutes: 400 / MIN, maxIdleMinutes: 120 / MIN, idleCompactMinutes: 120 / MIN }, { storage });
     await turn(h, "smaller", "acme/messages-pro", body(150000, { breakpoints: scope === "warm" }), {}, usageResponse({ input_tokens: 49900, output_tokens: 100 }));
-    await sleep(20);
+    await until(() => !storage.map.has("idle/smaller"), 50); // stop before the 120 ms idle timer can remove it
     assert.equal(storage.map.has("idle/smaller"), false, `${scope}: usage below threshold removes estimated-large deadline`);
     await sleep(150);
     assert.equal(h.compacted.length, 0, `${scope}: large estimate + small real usage -> not compacted`);
@@ -200,7 +201,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     const h = await harness({ keepWarm: false, idleCompactMinutes: 80 / MIN });
     const e = await turn(h, "fallback", "omni/router-gpt", body(150000, { breakpoints: false }), {}, response);
     await h.hooks["http.response"]({ ...e, kind: "generate", response: usageResponse({ input_tokens: 1 }) });
-    await sleep(130);
+    await until(() => h.compacted.length > 0);
     assert.equal(h.compacted.length, 1, "unusable usage: chars/4 fallback still compacts");
     h.cleanup();
   }
@@ -237,11 +238,11 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     await h.hooks.context(contextEvent("due", "acme/messages-pro", b));
     const e = { sessionID: "due", kind: "primary", model: ref("acme/messages-pro"), request: req(b) };
     await h.hooks["http.request"](e);
-    await sleep(10);
+    await until(() => storage.map.has("idle/due"));
     const due = storage.map.get("idle/due")?.due;
     assert.equal(typeof due, "number");
     await h.hooks["http.response"]({ ...e, response: usageResponse({ input_tokens: 160000, output_tokens: 1000 }) });
-    await sleep(10);
+    await until(() => storage.map.get("idle/due")?.tokens === 161000);
     assert.equal(storage.map.get("idle/due")?.tokens, 161000);
     assert.equal(storage.map.get("idle/due")?.due, due, `${scope}: usage does not restart the idle deadline`);
     h.cleanup();
@@ -252,7 +253,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
 //    native prompt, final compaction lands at lastActive + maxIdle (not at the next tick), native re-warm vetoed after it.
 //    Time unit U ms; margins of at least U between every deadline and its check.
 {
-  const U = 30;
+  const U = 100;
   const h = await harness({ warmAfterMinutes: 4 * U / MIN, maxIdleMinutes: 9 * U / MIN, idleCompactMinutes: 3 * U / MIN });
   h.ctx.onGenerate = async ({ sessionID }) => {
     const e = { sessionID, kind: "generate", model: ref("acme/messages-pro"), request: req({ messages: [] }) };
@@ -269,11 +270,11 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   await h.hooks["http.response"]({ ...native, response: new Response("{}", { status: 200 }) });
   await sleep(3 * U); // ~5U: the original 4U tick must have moved to ~6U
   assert.equal(h.generated.length, 0, "plugin tick is re-armed after a successful native warm");
-  await sleep(2 * U); // ~7U
+  await until(() => h.generated.length > 0);
   assert.equal(h.generated.length, 1, "plugin tick follows the native touch");
   assert.deepEqual(h.generated[0], { sessionID: "w1", prompt: NATIVE }, "carrier uses the native keep-alive prompt");
   assert.equal(h.compacted.length, 0, "no root idle compaction for a plugin-warmed session at idleCompactMinutes");
-  await sleep(4 * U); // ~11U: second tick would be due at ~10U (touch 6U + 4U), but lastActive + maxIdle = 9U
+  await sleep(5 * U); // Wait past the would-be second tick (~10U) to check that it did not replay.
   assert.deepEqual(h.compacted, [{ sessionID: "w1", delivery: "queue" }], "one queued compaction at lastActive + maxIdle");
   assert.equal(h.generated.length, 1, "compaction replaces the tick that would pass maxIdle");
   assert.match(h.log(), /"compact.idle"[^\n]*"scope":"warm"/);
@@ -296,13 +297,13 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   try {
     const model = "acme/messages-pro";
     await turn(h, "duplicate", model, body(150_000));
-    for (let i = 0; i < 100 && h.waits.length < 1; i++) await sleep(10);
+    await until(() => h.waits.length >= 1, 1000);
     assert.equal(h.waits.length, 1, "first final tick is waiting");
     const nb = body(150_000); nb.messages.push({ role: "user", content: [{ type: "text", text: NATIVE }] });
     const native = { sessionID: "duplicate", kind: "generate", model: ref(model), request: req(nb) };
     await h.hooks["http.request"](native);
     await h.hooks["http.response"]({ ...native, response: new Response("{}", { status: 200 }) });
-    for (let i = 0; i < 100 && h.waits.length < 2; i++) await sleep(10);
+    await until(() => h.waits.length >= 2, 1000);
     assert.equal(h.waits.length, 2, "second final tick is waiting");
     release();
     await sleep(30);
@@ -316,11 +317,11 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
 // 3. other root sessions: compaction after idleCompactMinutes, decided by catalog economics
 {
   const run = async (model, tokens, options = {}, flags = {}) => {
-    const h = await harness({ idleCompactMinutes: 40 / MIN, ...options }, flags);
+    const h = await harness({ idleCompactMinutes: 100 / MIN, ...options }, flags);
     await turn(h, "r", model, body(tokens, { breakpoints: false }));
-    await sleep(25);
+    await sleep(40);
     const early = h.compacted.length;
-    await sleep(45);
+    await sleep(110);
     h.cleanup();
     return { ...h, early };
   };
@@ -340,7 +341,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   let release;
   const h = await harness({ idleCompactMinutes: 30 / MIN }, { waitFor: () => new Promise((r) => { release = r; }) });
   await turn(h, "busy", "omni/router-gpt", body(150_000, { breakpoints: false }));
-  await sleep(45); // timer fired, wait() pending (session busy, e.g. a long tool call)
+  await until(() => release); // timer fired, wait() pending (session busy, e.g. a long tool call)
   await h.hooks.context(contextEvent("busy", "omni/router-gpt", body(150_000, { breakpoints: false })));
   release();
   await sleep(10);
@@ -366,13 +367,13 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   assert.equal((await run("acme/messages-pro", 150_000, { childResumeRate: 0.0001 })).compacted.length, 0, "childResumeRate drives the decision");
   assert.equal((await run("acme/messages-pro", 150_000, { childResumeRate: 0 })).compacted.length, 0, "childResumeRate 0 is honoured, not replaced by the default");
   // a re-prompt before the quiet period ends postpones the compaction
-  const h = await harness({ childIdleSeconds: 0.05 }, { parents: { k2: "root1" } });
+  const h = await harness({ childIdleSeconds: 0.2 }, { parents: { k2: "root1" } });
   await turn(h, "k2", "acme/messages-pro", body(150_000, { breakpoints: false }), { "x-parent-session-id": "root1" });
-  await sleep(30);
+  await sleep(100);
   await turn(h, "k2", "acme/messages-pro", body(150_000, { breakpoints: false }), { "x-parent-session-id": "root1" });
-  await sleep(35);
+  await sleep(140);
   assert.equal(h.compacted.length, 0, "quiet period restarted by new activity");
-  await sleep(40);
+  await until(() => h.compacted.length > 0);
   assert.equal(h.compacted.length, 1, "one compaction after the child is quiet");
   h.cleanup();
 }
@@ -425,7 +426,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   const h = await harness({ idleCompactMinutes: 20 / MIN, warmSummary: false, coreCompactionWarm: true });
   const b = body(150_000, { breakpoints: false });
   await turn(h, "z", "omni/router-gpt", b);
-  await sleep(40);
+  await until(() => h.compacted.length > 0);
   assert.equal(h.compacted.length, 1, "plugin requested idle compaction");
   for (const sid of ["z", "other"]) {
     const event = compactionEvent(sid, "omni/router-gpt", b);
@@ -490,7 +491,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
 {
   const defaults = await harness({ idleCompactMinutes: 20 / MIN });
   await turn(defaults, "c0", "omni/router-gpt", body(150_000, { breakpoints: false }));
-  await sleep(40);
+  await until(() => defaults.compacted.length > 0);
   assert.equal(defaults.compacted.length, 1, "omitted coreCompactionWarm -> warm pricing for non-native model");
   defaults.cleanup();
   const native = await harness({ idleCompactMinutes: 20 / MIN });
@@ -505,7 +506,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   cold.cleanup();
   const warm = await harness({ idleCompactMinutes: 20 / MIN, coreCompactionWarm: true });
   await turn(warm, "c2", "omni/router-gpt", body(150_000, { breakpoints: false }));
-  await sleep(40);
+  await until(() => warm.compacted.length > 0);
   assert.equal(warm.compacted.length, 1, "coreCompactionWarm:true -> warm pricing");
   warm.cleanup();
 }
@@ -528,13 +529,14 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
 // 7a. the final tick checks activity since it was ARMED: a context event without a request (cancelled step) voids it;
 //     the session then follows the normal root idle path
 {
-  const h = await harness({ warmAfterMinutes: 90 / MIN, maxIdleMinutes: 45 / MIN, idleCompactMinutes: 75 / MIN });
-  await turn(h, "ft", "acme/messages-pro", body(150_000)); // plugin-warmed; final tick at 45 ms (warm would pass maxIdle)
-  await sleep(20);
-  await h.hooks.context(contextEvent("ft", "acme/messages-pro", body(150_000))); // activity at ~20 ms, request cancelled
-  await sleep(50); // ~70 ms: the stale final tick fired at 45 ms
+  const U = 75;
+  const h = await harness({ warmAfterMinutes: 6 * U / MIN, maxIdleMinutes: 3 * U / MIN, idleCompactMinutes: 5 * U / MIN });
+  await turn(h, "ft", "acme/messages-pro", body(150_000)); // plugin-warmed; final tick at 3U (warm would pass maxIdle)
+  await sleep(U);
+  await h.hooks.context(contextEvent("ft", "acme/messages-pro", body(150_000))); // activity at ~U, request cancelled
+  await sleep(3 * U); // ~4U: after the stale final tick, before the root deadline at ~6U
   assert.equal(h.compacted.length, 0, "stale final tick does not compact");
-  await sleep(60); // ~130 ms: root idle timer from the context event (20 + 75 = 95 ms)
+  await until(() => h.log().includes('"event":"compact.idle"'));
   assert.deepEqual(h.compacted, [{ sessionID: "ft", delivery: "queue" }], "root idle path takes over");
   assert.match(h.log(), /"compact.idle"[^\n]*"scope":"root"/);
   h.cleanup();
@@ -543,11 +545,12 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
 //     the wait instead of compacting right away
 {
   let first = true;
-  const h = await harness({ childIdleSeconds: 0.04 }, { parents: { kb: "root1" }, waitFor: () => (first ? (first = false, sleep(60)) : undefined) });
+  const U = 80;
+  const h = await harness({ childIdleSeconds: 2 * U / 1000 }, { parents: { kb: "root1" }, waitFor: () => (first ? (first = false, sleep(3 * U)) : undefined) });
   await turn(h, "kb", "acme/messages-pro", body(150_000, { breakpoints: false }), { "x-parent-session-id": "root1" });
-  await sleep(120); // timer at 40, wait until ~100, re-armed to ~140
+  await sleep(6 * U); // timer at 2U, wait until ~5U, re-armed to ~7U
   assert.equal(h.compacted.length, 0, "no compaction right when the busy session became idle");
-  await sleep(60); // ~180
+  await until(() => h.compacted.length > 0);
   assert.equal(h.compacted.length, 1, "compaction one quiet period after idle");
   h.cleanup();
 }
@@ -556,7 +559,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
 {
   const h = await harness({ idleCompactMinutes: 20 / MIN });
   await turn(h, "q2", "omni/router-gpt", body(150_000, { breakpoints: false }));
-  await sleep(40);
+  await until(() => h.compacted.length > 0);
   assert.equal(h.compacted.length, 1, "idle-compacted");
   const qb = body(10); qb.messages.push({ role: "user", content: [{ type: "text", text: `quoted: ${NATIVE}` }] }, { role: "user", content: [{ type: "text", text: "something else" }] });
   await h.hooks["http.request"]({ sessionID: "q2", kind: "generate", model: ref("omni/router-gpt"), request: req(qb) });
@@ -565,9 +568,10 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
 }
 // 7d. a failed native warm does not count as a cache touch
 {
-  const h = await harness({ warmAfterMinutes: 60 / MIN, maxIdleMinutes: 600 / MIN });
+  const U = 100;
+  const h = await harness({ warmAfterMinutes: 4 * U / MIN, maxIdleMinutes: 40 * U / MIN });
   await turn(h, "nf", "acme/messages-pro", body(10));
-  await sleep(20);
+  await sleep(2 * U);
   const nb = body(10); nb.messages.push({ role: "user", content: [{ type: "text", text: NATIVE }] });
   const e = { sessionID: "nf", kind: "generate", model: ref("acme/messages-pro"), request: req(nb) };
   await h.hooks["http.request"](e);
@@ -575,7 +579,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   const other = { sessionID: "nf", kind: "generate", model: ref("acme/messages-pro"), request: req(body(10)) };
   await h.hooks["http.response"]({ ...other, response: new Response("{}", { status: 200 }) });
   await h.hooks["http.response"]({ ...e, response: new Response("{}", { status: 529 }) });
-  await sleep(60); // ~80 ms: original tick at 60 ms must have fired (a touch at 20 would have moved it to 80+)
+  await sleep(3 * U); // ~5U: after the original tick at 4U, before a moved tick at 6U
   assert.equal(h.generated.length, 1, "failed native warm did not move the plugin tick");
   h.cleanup();
 }
@@ -583,13 +587,14 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
 // 7e. a context-only step (cancelled before its request) while an ordinary warm is pending also hands over to the
 //     root idle path, like a stale final tick (7a)
 {
-  const h = await harness({ warmAfterMinutes: 60 / MIN, maxIdleMinutes: 6000 / MIN, idleCompactMinutes: 90 / MIN });
-  await turn(h, "cw", "acme/messages-pro", body(150_000)); // plugin-warmed; first warm due at 60 ms
-  await sleep(20);
-  await h.hooks.context(contextEvent("cw", "acme/messages-pro", body(150_000))); // activity at ~20 ms, no request
-  await sleep(70); // ~90 ms: the pending warm (60 ms) saw new activity
+  const U = 75;
+  const h = await harness({ warmAfterMinutes: 3 * U / MIN, maxIdleMinutes: 6000 / MIN, idleCompactMinutes: 5 * U / MIN });
+  await turn(h, "cw", "acme/messages-pro", body(150_000)); // plugin-warmed; first warm due at 3U
+  await sleep(U);
+  await h.hooks.context(contextEvent("cw", "acme/messages-pro", body(150_000))); // activity at ~U, no request
+  await sleep(4 * U); // ~5U: the pending warm due at 3U saw new activity
   assert.equal(h.generated.length, 0, "stale warm does not replay");
-  await sleep(60); // ~150 ms: root idle timer from the context event (20 + 90 = 110 ms)
+  await until(() => h.log().includes('"event":"compact.idle"'));
   assert.deepEqual(h.compacted, [{ sessionID: "cw", delivery: "queue" }], "root idle path takes over");
   assert.match(h.log(), /"compact.idle"[^\n]*"scope":"root"/);
   h.cleanup();
@@ -599,9 +604,9 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
 //     is not "busy". Busy = the wait itself took at least min(1 s, half the quiet period), measured from its own start
 //     to its own resolution (catalog time excluded).
 {
-  const h = await harness({ idleCompactMinutes: 40 / MIN }, { waitFor: () => sleep(5) });
+  const h = await harness({ idleCompactMinutes: 200 / MIN }, { waitFor: () => sleep(5) });
   await turn(h, "aw", "omni/router-gpt", body(150_000, { breakpoints: false }));
-  await sleep(80); // timer at 40, wait ~5 ms -> not busy -> compacts at ~45
+  await until(() => h.compacted.length > 0);
   assert.deepEqual(h.compacted, [{ sessionID: "aw", delivery: "queue" }], "async idle wait still compacts");
   h.cleanup();
 }
@@ -609,12 +614,13 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
 // 7g. exact quiet period from core's time.idle (when the session's last execution ended): a session that went idle
 //     shortly before its timer fired is compacted one full quiet period after that idle time, not right away
 {
-  const t0 = Date.now();
-  const h = await harness({ idleCompactMinutes: 60 / MIN }, { idleAt: { ti: () => t0 + 55 } });
+  const U = 100;
+  const t0 = Date.now() + 2 * U;
+  const h = await harness({ idleCompactMinutes: 3 * U / MIN }, { idleAt: { ti: () => t0 + 55 } });
   await turn(h, "ti", "omni/router-gpt", body(150_000, { breakpoints: false }));
-  await sleep(90); // timer at 60; idle since 55 -> re-armed for the remainder (until ~115)
+  await sleep(4 * U); // after the first timer at 3U, before the full quiet period at ~5.5U
   assert.equal(h.compacted.length, 0, "not compacted 5 ms after the session became idle");
-  await sleep(60); // ~150
+  await until(() => h.compacted.length > 0);
   assert.deepEqual(h.compacted, [{ sessionID: "ti", id: idleCompactID("ti", t0 + 55), delivery: "queue" }], "compacted one quiet period after time.idle");
   h.cleanup();
 }
@@ -626,7 +632,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   {
     const h = await harness({ debug: true, idleCompactMinutes: 20 / MIN });
     await turn(h, "fired-idle", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(60);
+    await until(() => h.compacted.length > 0);
     assert.equal(h.compacted.length, 1, "idle timer fired and queued compaction");
     h.cleanup();
     assert.doesNotMatch(h.log(), /"compact\.dropped"/, "already-fired idle timer is not counted as dropped on cleanup");
@@ -669,17 +675,17 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   //     compacts after remaining time (not a full new period); compact.rearmed count 1 logged; (d) entry removed after
   {
     const storage = fakeStorage();
-    const a = await harness({ idleCompactMinutes: 80 / MIN }, { storage, location: loc });
+    const a = await harness({ idleCompactMinutes: 240 / MIN }, { storage, location: loc });
     await turn(a, "rearm-root", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(30);
-    a.cleanup(); // ~50 ms remaining
+    await sleep(80);
+    a.cleanup(); // ~160 ms remaining
     assert.equal(a.compacted.length, 0, "A unloaded before timer fired");
 
-    // B has a huge idleCompactMinutes (5000 ms), so only the persisted due (~50 ms left) can fire in 90 ms
+    // B has a huge idleCompactMinutes (5000 ms); only the restored deadline can fire within the poll's budget.
     const b = await harness({ idleCompactMinutes: 5000 / MIN }, { storage, location: loc });
-    await sleep(20);
+    await sleep(60);
     assert.equal(b.compacted.length, 0, "not compacted before remaining time");
-    await sleep(70);
+    await until(() => b.log().includes('"event":"compact.idle"') && !storage.map.has("idle/rearm-root"), 1000);
     assert.deepEqual(b.compacted, [{ sessionID: "rearm-root", delivery: "queue" }], "B compacted after remaining time");
     assert.match(b.log(), /"event":"compact\.rearmed","count":1/, "compact.rearmed count 1 logged");
     assert.match(b.log(), /"compact\.idle"[^\n]*"scope":"root"/);
@@ -692,10 +698,10 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     const storage = fakeStorage();
     const a = await harness({ warmAfterMinutes: 200 / MIN, maxIdleMinutes: 70 / MIN, idleCompactMinutes: 5000 / MIN }, { storage, location: loc });
     await turn(a, "rearm-warm", "acme/messages-pro", body(150_000));
-    await sleep(20);
-    a.cleanup(); // ~50 ms remaining until maxIdleMs (70 ms)
+    await until(() => storage.map.get("idle/rearm-warm")?.warm);
+    a.cleanup();
     const b = await harness({ idleCompactMinutes: 5000 / MIN }, { storage, location: loc });
-    await sleep(80);
+    await until(() => b.log().includes('"event":"compact.idle"') && !storage.map.has("idle/rearm-warm"), 1000);
     assert.deepEqual(b.compacted, [{ sessionID: "rearm-warm", delivery: "queue" }], "formerly warmed session restored and compacted at maxIdleMs");
     assert.match(b.log(), /"compact\.idle"[^\n]*"scope":"root"/, "restored with root scope");
     assert.equal(storage.map.has("idle/rearm-warm"), false);
@@ -721,7 +727,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     const storage = fakeStorage();
     await storage.set("idle/stale", { dir: loc.directory, ws: loc.workspaceID, child: false, model: ref("omni/router-gpt"), tokens: 150_000, due: Date.now() - 60 * MIN - 1000 });
     const b = await harness({ idleCompactMinutes: 40 / MIN }, { storage, location: loc });
-    await sleep(50);
+    await until(() => !storage.map.has("idle/stale"));
     assert.equal(b.compacted.length, 0, "stale entry not compacted");
     assert.equal(storage.map.has("idle/stale"), false, "stale entry removed from storage");
     assert.doesNotMatch(b.log(), /"compact\.rearmed"/);
@@ -734,20 +740,20 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     await turn(a, "k1", "acme/messages-pro", body(150_000, { breakpoints: false }), { "x-parent-session-id": "r" });
     await turn(a, "k2", "acme/messages-pro", body(150_000, { breakpoints: false }), { "x-parent-session-id": "r" });
     await hCompactionCheck(a, storage);
-    await sleep(20);
+    await until(() => storage.map.has("idle/k1"));
     a.cleanup();
     const b = await harness({ childIdleSeconds: 5, idleCompactMinutes: 5000 / MIN }, { storage, location: loc, parents: { k1: "r" } });
-    await sleep(100);
+    await until(() => b.log().includes('"event":"compact.idle"'), 1000);
     assert.deepEqual(b.compacted, [{ sessionID: "k1", delivery: "queue" }], "child session restored and compacted");
     assert.match(b.log(), /"event":"compact\.rearmed","count":1/);
     assert.match(b.log(), /"compact\.idle"[^\n]*"scope":"child"/, "child restores with child scope");
     b.cleanup();
   }
   async function hCompactionCheck(h, storage) {
-    await sleep(5);
+    await until(() => storage.map.has("idle/k2"));
     assert.ok(storage.map.has("idle/k2"));
     await h.hooks.compaction(compactionEvent("k2", "acme/messages-pro", body(10, { breakpoints: false })));
-    await sleep(5);
+    await until(() => !storage.map.has("idle/k2"));
     assert.equal(storage.map.has("idle/k2"), false, "onCompaction removes idle/<id>");
   }
   // (g) review round 1 regressions: (1) core compaction during scan does not re-arm; (2) stale scan snapshot does not
@@ -768,7 +774,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
       const release = holdScan(storage);
       const h = await harness({ idleCompactMinutes: 40 / MIN }, { storage, location: loc });
       await h.hooks.compaction(compactionEvent("core-race", "omni/router-gpt", body(10, { breakpoints: false })));
-      await sleep(5);
+      await until(() => !storage.map.has("idle/core-race"));
       assert.equal(storage.map.has("idle/core-race"), false);
       release();
       await sleep(50);
@@ -802,7 +808,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
       await h.hooks.context(contextEvent("write-order", "acme/messages-pro", b));
       await h.hooks["http.request"]({ sessionID: "write-order", kind: "primary", model: ref("acme/messages-pro"), request: req(b) });
       await release();
-      await sleep(10);
+      await until(() => storage.map.get("idle/write-order")?.warm);
       assert.ok(storage.map.get("idle/write-order")?.due >= t0 + 180, "warmed primary deadline not overwritten by earlier context set");
       h.cleanup();
 
@@ -814,22 +820,22 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
       await h2.hooks.context(contextEvent("write-remove", "omni/router-gpt", body(150_000, { breakpoints: false })));
       await h2.hooks.compaction(compactionEvent("write-remove", "omni/router-gpt", body(10, { breakpoints: false })));
       await release2();
-      await sleep(10);
+      await until(() => !storage2.map.has("idle/write-remove"));
       assert.equal(storage2.map.has("idle/write-remove"), false, "onCompaction remove ordered after earlier context set");
       h2.cleanup();
     }
     // 4. growth: below-compactMinTokens not saved; terminal economics skip (why) drops persisted entry
     {
       const storage = fakeStorage();
-      const h = await harness({ idleCompactMinutes: 30 / MIN }, { storage, location: loc });
+      const h = await harness({ idleCompactMinutes: 120 / MIN }, { storage, location: loc });
       await turn(h, "small-ctx", "omni/router-gpt", body(10, { breakpoints: false }));
       await turn(h, "small-warm", "acme/messages-pro", body(10));
       await sleep(10);
       assert.equal(storage.map.size, 0, "sessions below compactMinTokens do not persist idle entries");
       await turn(h, "cheap-skip", "acme/dirt-cheap", body(150_000, { breakpoints: false }));
-      await sleep(10);
+      await until(() => storage.map.has("idle/cheap-skip"));
       assert.equal(storage.map.has("idle/cheap-skip"), true, "above compactMinTokens saved on arm");
-      await sleep(50);
+      await until(() => !storage.map.has("idle/cheap-skip"));
       assert.equal(h.compacted.length, 0);
       assert.equal(storage.map.has("idle/cheap-skip"), false, "terminal economics skip drops persisted entry");
       h.cleanup();
@@ -837,12 +843,12 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     // 4b. below-threshold context removes an armed idle deadline; busy re-arm persists the remaining quiet window
     {
       const storage = fakeStorage();
-      const h = await harness({ idleCompactMinutes: 40 / MIN }, { storage, location: loc });
+      const h = await harness({ idleCompactMinutes: 160 / MIN }, { storage, location: loc });
       await turn(h, "drop-below", "omni/router-gpt", body(150_000, { breakpoints: false }));
-      await sleep(10);
+      await until(() => storage.map.has("idle/drop-below"));
       assert.ok(storage.map.has("idle/drop-below"), "large context saves an idle deadline");
       await h.hooks.context(contextEvent("drop-below", "omni/router-gpt", body(10, { breakpoints: false })));
-      await sleep(10);
+      await until(() => !storage.map.has("idle/drop-below"), 70); // stop before the 160 ms idle timer can remove it
       assert.equal(storage.map.has("idle/drop-below"), false, "below threshold clears the persisted idle deadline");
       h.cleanup();
 
@@ -850,9 +856,10 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
       const t0 = Date.now();
       const h2 = await harness({ idleCompactMinutes: 60 / MIN }, { storage: storage2, location: loc, idleAt: { "busy-rearm": () => t0 + 55 } });
       await turn(h2, "busy-rearm", "omni/router-gpt", body(150_000, { breakpoints: false }));
+      await until(() => storage2.map.has("idle/busy-rearm"));
       const original = storage2.map.get("idle/busy-rearm")?.due;
       assert.ok(typeof original === "number", "busy session initially stores a deadline");
-      await sleep(90);
+      await until(() => storage2.map.get("idle/busy-rearm")?.due > original);
       const due = storage2.map.get("idle/busy-rearm")?.due;
       assert.ok(typeof due === "number" && due > original, "busy re-arm updates the stored deadline to the remaining quiet window");
       h2.cleanup();
@@ -878,7 +885,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   {
     const h = await harness({ childIdleSeconds: 0.04, rootCompact: false }, { parents: { k: "root1" } });
     await turn(h, "k", "acme/messages-pro", body(150_000), { "x-parent-session-id": "root1" });
-    await sleep(80);
+    await until(() => h.compacted.length > 0);
     h.cleanup();
     assert.deepEqual(h.compacted, [{ sessionID: "k", delivery: "queue" }], "rootCompact:false keeps child compaction");
   }
@@ -886,7 +893,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   {
     const h = await harness({ warmAfterMinutes: 200 / MIN, maxIdleMinutes: 50 / MIN, idleCompactMinutes: 5000 / MIN, rootCompact: false });
     await turn(h, "w", "acme/messages-pro", body(150_000));
-    await sleep(90);
+    await until(() => h.log().includes('"event":"compact.idle"'));
     h.cleanup();
     assert.deepEqual(h.compacted, [{ sessionID: "w", delivery: "queue" }], "rootCompact:false keeps warm compaction");
     assert.match(h.log(), /"compact.idle"[^\n]*"scope":"warm"/);
@@ -897,7 +904,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     const a = await harness({ warmAfterMinutes: 200 / MIN, maxIdleMinutes: 70 / MIN, idleCompactMinutes: 80 / MIN }, { storage, location: loc });
     await turn(a, "rc-warm", "acme/messages-pro", body(150_000));
     await turn(a, "rc-root", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(20);
+    await until(() => storage.map.get("idle/rc-warm")?.warm && storage.map.has("idle/rc-root"));
     a.cleanup();
     const b = await harness({ idleCompactMinutes: 5000 / MIN, rootCompact: false }, { storage, location: loc });
     await sleep(110);
@@ -914,7 +921,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
   // (a) excluded root + warm session vs non-excluded sessions in the same run; TTL and keep-warm still apply;
   //     invalid option values are ignored
   {
-    const U = 25;
+    const U = 100;
     const storage = fakeStorage();
     const h = await harness(
       { warmAfterMinutes: 2 * U / MIN, maxIdleMinutes: 5 * U / MIN, idleCompactMinutes: 2 * U / MIN, excludeSessions: ["ex-root", "ex-warm", "", 42, null] },
@@ -930,7 +937,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     const warmTurn = await turn(h, "ex-warm", "acme/messages-pro", body(150_000));
     assert.equal(JSON.parse(await warmTurn.request.text()).system[0].cache_control.ttl, "1h", "excluded session still gets 1h cache TTL");
     await turn(h, "ok-warm", "acme/messages-pro", body(150_000));
-    await sleep(10);
+    await until(() => storage.map.has("idle/ok-root"));
     assert.equal(storage.map.has("idle/ex-root"), false, "excluded root deadline not persisted");
     assert.equal(storage.map.has("idle/ex-warm"), false, "excluded warm deadline not persisted");
     assert.equal(storage.map.has("idle/ok-root"), true, "non-excluded root deadline persisted");
@@ -954,7 +961,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     assert.deepEqual(h.compacted, [{ sessionID: "ok-child", delivery: "queue" }], "excluded child not compacted; non-excluded child compacted");
     const bad = await harness({ idleCompactMinutes: 30 / MIN, excludeSessions: "not-an-array" });
     await turn(bad, "not-an-array", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(60);
+    await until(() => bad.compacted.length > 0);
     bad.cleanup();
     assert.equal(bad.compacted.length, 1, "non-array excludeSessions is ignored");
   }
@@ -964,7 +971,7 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     const a = await harness({ idleCompactMinutes: 80 / MIN }, { storage, location: loc });
     await turn(a, "rearm-ex", "omni/router-gpt", body(150_000, { breakpoints: false }));
     await turn(a, "rearm-ok", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(20);
+    await until(() => storage.map.has("idle/rearm-ex") && storage.map.has("idle/rearm-ok"));
     a.cleanup();
     assert.equal(storage.map.has("idle/rearm-ex"), true, "persisted before exclusion");
     const b = await harness({ idleCompactMinutes: 5000 / MIN, excludeSessions: ["rearm-ex"] }, { storage, location: loc });
@@ -1002,17 +1009,17 @@ function fakeCore() {
     const gate = new Promise((resolve) => { release = resolve; });
     const h1 = await harness({ idleCompactMinutes: 80 / MIN }, { storage, location: loc, compactFn: core.compact, idleAt: { dup: () => idle0 } });
     await turn(h1, "dup", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(15);
+    await until(() => storage.map.has("idle/dup"));
     const h2 = await harness({ idleCompactMinutes: 80 / MIN }, { storage, location: loc, compactFn: core.compact, idleAt: { dup: () => idle0 }, waitFor: () => gate });
-    await sleep(15);
+    await until(() => h2.log().includes('"event":"compact.rearmed"'));
     assert.match(h2.log(), /"compact.rearmed"/, "the second process restored the first one's persisted deadline");
-    for (let i = 0; i < 100 && h1.compacted.length < 1; i++) await sleep(10);
+    await until(() => h1.compacted.length > 0, 1000);
     assert.equal(h1.compacted.length, 1, "first process compacted");
     if (delivered) for (const id of core.items.keys()) core.delivered.add(id);
     release();
-    for (let i = 0; i < 100 && h2.compacted.length < 1; i++) await sleep(10);
+    await until(() => h2.compacted.length > 0, 1000);
     assert.equal(h2.compacted.length, 1, "second process fired the same deadline");
-    await sleep(20);
+    await until(() => h2.log().includes(delivered ? '"event":"compact.duplicate"' : '"event":"compact.idle"') && !storage.map.has("idle/dup"));
     const want = idleCompactID("dup", idle0);
     assert.deepEqual(h2.compacted, [{ sessionID: "dup", id: want, delivery: "queue" }]);
     assert.deepEqual(h1.compacted, h2.compacted, "both processes send the identical id");
@@ -1035,7 +1042,7 @@ function fakeCore() {
   {
     const h = await harness({ idleCompactMinutes: 20 / MIN }, { compactFn: async () => { throw new Error("boom"); }, idleAt: { bad: () => idle0 } });
     await turn(h, "bad", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(80);
+    await until(() => h.log().includes('"event":"compact.failed"'));
     const names = events(h).filter((e) => e.sessionID === "bad").map((e) => e.event);
     assert.deepEqual(names, ["compact.failed"], "other errors: compact.failed");
     h.cleanup();
@@ -1065,17 +1072,18 @@ function fakeCore() {
     const gate = new Promise((resolve) => { release = resolve; });
     const h1 = await harness({ idleCompactMinutes: 80 / MIN }, { storage, location: loc, compactFn: core.compact, contextFn: core.context, idleAt: { fin: () => idle0 } });
     await turn(h1, "fin", "omni/router-gpt", body(150_000, { breakpoints: false }), {}, http ? new Response(JSON.stringify({ usage: { input_tokens: 149000, output_tokens: 1000 } })) : undefined);
-    await sleep(15);
+    await until(() => storage.map.has("idle/fin"));
     const h2 = await harness({ debug: true, idleCompactMinutes: 80 / MIN }, { storage, location: loc, compactFn: core.compact, contextFn: core.context, idleAt: { fin: () => idleB }, waitFor: () => gate });
-    await sleep(15);
+    await until(() => h2.log().includes('"event":"compact.rearmed"'));
     assert.match(h2.log(), /"compact.rearmed"/, `${name2}: the second process restored the deadline`);
-    for (let i = 0; i < 100 && h1.compacted.length < 1; i++) await sleep(10);
+    await until(() => h1.compacted.length > 0, 1000);
     assert.equal(h1.compacted.length, 1, `${name2}: first process compacted`);
     // the compaction ran: the context is now the compaction, then what came after; time.idle moved on
     core.messages = [summary, ...after];
     idleB = Date.now() - 1000;
     release();
-    await sleep(120);
+    if (calls) await until(() => h2.compacted.length > 0);
+    else await sleep(120);
     assert.equal(h2.compacted.length, calls, `${name2}: second process made ${calls} compaction call(s)`);
     if (!calls) {
       assert.match(h2.log(), /"compact.skip"[^\n]*"sessionID":"fin"[^\n]*"reason":"below compactMinTokens"/, `${name2}: sized from the small context`);
@@ -1091,7 +1099,7 @@ function fakeCore() {
   ]) {
     const h = await harness({ idleCompactMinutes: 20 / MIN }, { contextFn: async () => messages, idleAt: { nc: () => idle0 } });
     await turn(h, "nc", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(70);
+    await until(() => h.compacted.length > 0);
     assert.equal(h.compacted.length, 1, `${name}: still compacts`);
     h.cleanup();
   }
@@ -1102,7 +1110,7 @@ function fakeCore() {
     for (const [sessionID, at] of [["ses_a", idleAt], ["ses_a", idleAt], ["ses_a", idleAt + 1], ["ses_b", idleAt]]) {
       const h = await harness({ idleCompactMinutes: 20 / MIN }, { idleAt: { [sessionID]: () => at } });
       await turn(h, sessionID, "omni/router-gpt", body(150_000, { breakpoints: false }));
-      await sleep(70);
+      await until(() => h.compacted.length > 0);
       assert.equal(h.compacted.length, 1);
       ids.push(h.compacted[0].id);
       h.cleanup();
@@ -1117,7 +1125,7 @@ function fakeCore() {
   {
     const h = await harness({ idleCompactMinutes: 20 / MIN });
     await turn(h, "noidle", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(70);
+    await until(() => h.log().includes('"event":"compact.idle"'));
     assert.deepEqual(h.compacted, [{ sessionID: "noidle", delivery: "queue" }]);
     assert.equal("id" in h.compacted[0], false, "no time.idle -> compact called without id");
     assert.equal(events(h).find((e) => e.event === "compact.idle")?.inboxID, undefined);
@@ -1127,7 +1135,7 @@ function fakeCore() {
   {
     const h = await harness({ idleCompactMinutes: 20 / MIN }, { compactFn: async () => ({ id: "msg_returned" }), idleAt: { ret: () => idle0 } });
     await turn(h, "ret", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(70);
+    await until(() => h.log().includes('"event":"compact.idle"'));
     assert.equal(events(h).find((e) => e.event === "compact.idle")?.inboxID, "msg_returned", "inboxID is the returned item's id");
     h.cleanup();
   }
@@ -1146,7 +1154,7 @@ function fakeCore() {
     assert.ok(chars > 1_000_000);
     const h = await harness({ idleCompactMinutes: 20 / MIN }, { contextFn: async () => [user("hi"), assistant(claude)] });
     await turn(h, "claude-agent", "omni/router-gpt", big);
-    await sleep(120);
+    await until(() => sized(h) !== undefined);
     assert.equal(h.compacted.length, 1);
     assert.equal(sized(h), 650851, "estimatedTokens from the session's recorded usage, not the character estimate");
     assert.deepEqual(h.contexts, [{ sessionID: "claude-agent" }]);
@@ -1160,7 +1168,7 @@ function fakeCore() {
     const after = [assistant(undefined), user("x".repeat(4000)), messages[4]];
     const h = await harness({ idleCompactMinutes: 20 / MIN }, { contextFn: async () => messages });
     await turn(h, "tail", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(120);
+    await until(() => sized(h) !== undefined);
     assert.equal(sized(h), Math.round(650851 + JSON.stringify(after).length / 4));
     h.cleanup();
   }
@@ -1189,7 +1197,7 @@ function fakeCore() {
     const b = body(150_000, { breakpoints: false });
     const h = await harness({ idleCompactMinutes: 20 / MIN }, { contextFn });
     await turn(h, "fb", "omni/router-gpt", b);
-    await sleep(120);
+    await until(() => sized(h) !== undefined);
     assert.equal(h.contexts.length, 1, `${name}: context read once`);
     assert.equal(h.compacted.length, 1, `${name}: compacted on the character estimate`);
     assert.equal(sized(h), Math.round(JSON.stringify({ system: b.system, messages: b.messages }).length / 4), `${name}: character estimate`);
@@ -1199,7 +1207,7 @@ function fakeCore() {
   {
     const h = await harness({ idleCompactMinutes: 20 / MIN }, { contextFn: async () => [assistant(claude)] });
     await turn(h, "usage", "omni/router-gpt", body(150_000, { breakpoints: false }), {}, new Response(JSON.stringify({ usage: { input_tokens: 99000, output_tokens: 1000 } })));
-    await sleep(120);
+    await until(() => sized(h) !== undefined);
     assert.equal(h.compacted.length, 1);
     assert.equal(sized(h), 100000, "provider usage sizes the session, not the recorded usage");
     assert.equal(h.contexts.length, 1, "one context read (already-compacted check)");
@@ -1210,7 +1218,7 @@ function fakeCore() {
     const h = await harness({ idleCompactMinutes: 20 / MIN });
     assert.equal(h.ctx.session.context, undefined);
     await turn(h, "old", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(120);
+    await until(() => h.compacted.length > 0);
     assert.equal(h.compacted.length, 1, "no session.context: compacted on the character estimate as before");
     h.cleanup();
   }
@@ -1222,11 +1230,11 @@ function fakeCore() {
       const storage = fakeStorage();
       const a = await harness({ idleCompactMinutes: 60 / MIN }, { storage, location: loc });
       await turn(a, "persist", "omni/router-gpt", body(150_000, { breakpoints: false }), {}, response);
-      await sleep(20);
+      await until(() => storage.map.get("idle/persist")?.sized === basis);
       a.cleanup();
       assert.equal(storage.map.get("idle/persist")?.sized, basis, `${basis}: basis persisted`);
       const b = await harness({ idleCompactMinutes: 5000 / MIN }, { storage, location: loc, contextFn: async () => [assistant({ ...claude, cache: { read: 148967, write: 1632 } })] });
-      await sleep(100);
+      await until(() => sized(b) !== undefined, 1000);
       assert.equal(b.compacted.length, 1, `${basis}: restored deadline fired`);
       assert.equal(b.contexts.length, 1, `${basis}: one context read`);
       assert.equal(sized(b), reads ? 150851 : 100000);
@@ -1253,7 +1261,8 @@ function fakeCore() {
     ]) {
       const h = await harness({ debug: true, idleCompactMinutes: 20 / MIN }, { contextFn: async () => [assistant(measured, { content })] });
       await turn(h, "tools", "omni/router-gpt", body(150_000, { breakpoints: false }));
-      await sleep(120);
+      if (want >= 100000) await until(() => sized(h) !== undefined);
+      else await sleep(120);
       if (want >= 100000) {
         assert.equal(h.compacted.length, 1, `${name}: compacted`);
         assert.equal(sized(h), want, `${name}: measured + local tool output`);
@@ -1279,7 +1288,7 @@ function fakeCore() {
     assert.deepEqual(h.contexts, [], "no context read while the session is busy");
     assert.equal(h.compacted.length, 0);
     settled = true; release();
-    await sleep(120);
+    await until(() => sized(h) !== undefined);
     assert.deepEqual(h.contexts, [{ sessionID: "busy" }], "one read, after the wait");
     assert.equal(h.compacted.length, 1);
     assert.equal(sized(h), 650851, "sized from the settled context");
@@ -1291,11 +1300,11 @@ function fakeCore() {
     const gate = new Promise((resolve) => { release = resolve; });
     const h = await harness({ idleCompactMinutes: 20 / MIN }, { contextFn: async () => { await gate; return [assistant(claude)]; }, idleAt: { race: () => Date.now() - 5000 } });
     await turn(h, "race", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(60);
+    await until(() => h.contexts.length > 0);
     assert.equal(h.contexts.length, 1, "read in flight");
     await turn(h, "race", "omni/router-gpt", body(150_000, { breakpoints: false }), {}, new Response(JSON.stringify({ usage: { input_tokens: 99000, output_tokens: 1000 } })));
     release();
-    await sleep(120);
+    await until(() => sized(h) !== undefined);
     assert.equal(h.compacted.length, 1, "only the newer activity's timer compacts");
     assert.equal(sized(h), 100000, "the old read did not overwrite the newer provider usage");
     h.cleanup();
@@ -1310,7 +1319,7 @@ function fakeCore() {
     await h.hooks.context(contextEvent("same", "omni/router-gpt", b));
     const e = { sessionID: "same", kind: "primary", model: ref("omni/router-gpt"), request: req(b) };
     await h.hooks["http.request"](e);
-    await sleep(60);
+    await until(() => h.contexts.length > 0);
     assert.equal(h.contexts.length, 1, "read in flight");
     await h.hooks["http.response"]({ ...e, response: new Response(JSON.stringify({ usage: { input_tokens: 49000, output_tokens: 1000 } })) });
     await sleep(20);
@@ -1328,7 +1337,7 @@ function fakeCore() {
     const outputOnly = assistant({ input: 0, output: 1000, reasoning: 0, cache: { read: 0, write: 0 } });
     const h = await harness({ idleCompactMinutes: 20 / MIN }, { contextFn: async () => [prompt, outputOnly] });
     await turn(h, "outonly", "omni/router-gpt", body(150_000, { breakpoints: false }));
-    await sleep(120);
+    await until(() => sized(h) !== undefined);
     assert.equal(h.compacted.length, 1, "compacted on the 150,000-token prompt");
     assert.equal(sized(h), Math.round(150000 + JSON.stringify([outputOnly]).length / 4), "anchored on the prompt record, not the output-only one");
     assert.ok(Math.abs(sized(h) - 150000) < 100, "about 150,000");
@@ -1349,13 +1358,13 @@ function fakeCore() {
   const viaSession = async (history, id) => { // a completed compaction with no usable anchor: the whole context is sized
     const h = await harness({ idleCompactMinutes: 20 / MIN, compactMinTokens: 1000 }, { contextFn: async () => history });
     await turn(h, id, "sub/free", body(10, { breakpoints: false }));
-    await sleep(120);
+    await until(() => sized(h) !== undefined);
     const n = sized(h); h.cleanup(); return n;
   };
   const viaHook = async (messages, id) => { // the context hook's own fallback (no HTTP usage, no session.context)
     const h = await harness({ idleCompactMinutes: 20 / MIN, compactMinTokens: 1000 });
     await h.hooks.context({ sessionID: id, agent: "build", model: ref("sub/free"), system: [{ type: "text", text: "sys" }], messages, options: {}, tools: {} });
-    await sleep(120);
+    await until(() => sized(h) !== undefined);
     const n = sized(h); h.cleanup(); return n;
   };
   const viaBody = async (blocks, id) => { // the request-body fallback, observed in the persisted idle size
@@ -1366,7 +1375,7 @@ function fakeCore() {
     const e = { sessionID: id, kind: "primary", model: ref("acme/messages-pro"), request: req(b) };
     await h.hooks["http.request"](e);
     await h.hooks["http.response"]({ ...e, response: new Response("{}") });
-    await sleep(20); // the deadline is persisted in the background
+    await until(() => storage.map.has("idle/" + id));
     const n = storage.map.get("idle/" + id)?.tokens; h.cleanup(); return { tokens: n, e };
   };
   const near = (n, media) => n >= media && n < media + 1000;
@@ -1379,7 +1388,7 @@ function fakeCore() {
     const messages = [{ type: "user", id: "msg_u", text: "hi" }, assistant([{ type: "tool", id: "t", name: "read", state: { status: "completed", input: {}, content: [file] }, time: {} }])];
     const h = await harness({ idleCompactMinutes: 20 / MIN, compactMinTokens: 50_000 }, { contextFn: async () => messages });
     await turn(h, "media-" + name, "omni/router-gpt", body(10, { breakpoints: false }));
-    await sleep(120);
+    await until(() => sized(h) !== undefined);
     assert.equal(h.compacted.length, 1, `${name}: sized above the 50,000 threshold`);
     assert.ok(sized(h) >= 50_000 + media && sized(h) < 60_000, `${name}: about ${50_000 + media} tokens, got ${sized(h)}`);
     h.cleanup();
@@ -1456,7 +1465,7 @@ function fakeCore() {
     const b = body(150_000, { breakpoints: false });
     const h = await harness({ idleCompactMinutes: 20 / MIN }, { contextFn });
     await turn(h, "ctx-failed", "omni/router-gpt", b);
-    await sleep(120);
+    await until(() => sized(h) !== undefined);
     const failed = events(h).filter((e) => e.event === "compact.context-failed");
     assert.equal(failed.length, 1, `${name}: one compact.context-failed line`);
     assert.equal(failed[0].sessionID, "ctx-failed");
