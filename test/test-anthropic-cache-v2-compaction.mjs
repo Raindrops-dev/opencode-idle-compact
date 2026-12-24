@@ -57,7 +57,14 @@ function fakeStorage(pageSize = 2) {
   };
 }
 
-async function harness(options = {}, { parents = {}, waitFor, genText, idleAt = {}, storage, location, compactFn, contextFn } = {}) {
+// Separate module instances, loaded up front: an import inside a case would eat its timing margins.
+const spares = [];
+for (let i = 0; i < 128; i++) spares.push((await import(`../index.js?${i}`)).default);
+const freshPlugin = () => spares.pop() ?? assert.fail("load more module instances");
+
+async function harness(options = {}, { parents = {}, waitFor, genText, idleAt = {}, storage, location, compactFn, contextFn, plug } = {}) {
+  // With entries to restore, an instance gets its own module, like a new process: restores take process-wide slots.
+  plug ??= storage?.map.size ? freshPlugin() : plugin;
   const logFile = join(dir, `log-${Math.random()}.jsonl`);
   const hooks = {}, generated = [], compacted = [], texts = [], waits = [], contexts = [];
   const ctx = {
@@ -75,7 +82,7 @@ async function harness(options = {}, { parents = {}, waitFor, genText, idleAt = 
       wait: async ({ sessionID }) => { waits.push(sessionID); if (waitFor) await waitFor(sessionID); },
     },
   };
-  const cleanup = await plugin.setup(ctx);
+  const cleanup = await plug.setup(ctx);
   const log = () => { try { return readFileSync(logFile, "utf8"); } catch { return ""; } };
   return { hooks, generated, compacted, texts, waits, contexts, ctx, cleanup, log };
 }
@@ -1483,6 +1490,227 @@ function fakeCore() {
     assert.doesNotMatch(h.log(), /compact.context-failed/, `${name}: no failure logged`);
     h.cleanup();
   }
+}
+
+// 14. An evicted session (16 newer warmed ones) is not warmed again, and is still compacted once, at the deadline
+//     already saved for it, by the instance that owns it.
+{
+  const U = 100;
+  const loc = { directory: "/proj/evict", workspaceID: "ws1" };
+  const options = { warmAfterMinutes: 4 * U / MIN, maxIdleMinutes: 10 * U / MIN };
+  const fill = async (h) => { for (let i = 0; i < 16; i++) await turn(h, `filler-${i}`, "acme/messages-pro", body(10)); };
+  // Warm "ev" in one instance, then evict it from `other` (default: the same instance). Fillers are too small to compact.
+  const evict = async (extra = {}, { other, ...flags } = {}) => {
+    // A module instance per case: an evicted session's compaction takes a process-wide slot (section 15).
+    const plug = freshPlugin();
+    const at = [];
+    const h = await harness({ ...options, ...extra }, { plug, compactFn: () => { at.push(Date.now()); return {}; }, ...flags });
+    const from = Date.now();
+    await turn(h, "ev", "acme/messages-pro", body(150_000));
+    const by = other ? await harness(options, { plug, location: { directory: "/proj/other", workspaceID: "ws1" } }) : h;
+    await fill(by);
+    assert.match(by.log(), /"warm\.stop","sessionID":"ev","reason":"evicted"/);
+    return { h, by, at, from, done: () => { h.cleanup(); if (other) by.cleanup(); } };
+  };
+  const once = [{ sessionID: "ev", delivery: "queue" }];
+  // (a) once, not before the deadline, no warm, persisted entry still saved as warmed
+  {
+    const storage = fakeStorage();
+    const { h, at, from, done } = await evict({}, { storage, location: loc });
+    await until(() => storage.map.get("idle/ev")?.warm);
+    const saved = storage.map.get("idle/ev");
+    assert.equal(saved?.warm, true, "evicted entry stays persisted as warm");
+    assert.ok(saved.due >= from + 10 * U, "evicted entry keeps the full deadline");
+    await sleep(6 * U);
+    assert.equal(h.compacted.length, 0, "evicted session not compacted before its deadline");
+    await until(() => h.compacted.length > 0);
+    await sleep(3 * U);
+    assert.deepEqual(h.compacted, once, "evicted session compacted once");
+    assert.ok(at[0] >= saved.due - 5, "at its saved deadline");
+    assert.equal(h.generated.filter((g) => g.sessionID === "ev").length, 0, "no warm after eviction");
+    assert.equal(storage.map.has("idle/ev"), false);
+    done();
+  }
+  // (b) evicted by another instance: the owner compacts
+  {
+    const { h, by, done } = await evict({}, { other: true });
+    await until(() => h.compacted.length > 0);
+    assert.deepEqual(h.compacted, once, "the owning instance compacts");
+    assert.equal(by.compacted.length, 0, "the evicting instance does not");
+    done();
+  }
+  // (c) rootCompact:false does not apply to a warmed session
+  {
+    const { h, done } = await evict({ rootCompact: false });
+    await until(() => h.compacted.length > 0);
+    assert.deepEqual(h.compacted, once, "rootCompact:false keeps the evicted session's compaction");
+    done();
+  }
+  // (d) new activity, a compaction and unload each cancel it; compactOnIdle:false saves no deadline, so nothing is armed
+  for (const [name, extra, cancel] of [
+    ["new activity", { idleCompactMinutes: 5000 / MIN }, (h) => h.hooks.context(contextEvent("ev", "acme/messages-pro", body(150_000)))],
+    ["compaction", {}, (h) => h.hooks.compaction(compactionEvent("ev", "acme/messages-pro", body(10)))],
+    ["unload", {}, (h) => h.cleanup()],
+    ["compactOnIdle:false", { compactOnIdle: false }, () => {}],
+  ]) {
+    const { h, done } = await evict(extra);
+    await cancel(h);
+    await sleep(14 * U);
+    assert.equal(h.compacted.length, 0, `${name}: the old deadline does not fire`);
+    done();
+  }
+  // (e) unloaded before the deadline: the next instance restores it
+  {
+    const storage = fakeStorage();
+    const { h, done } = await evict({}, { storage, location: loc });
+    await until(() => storage.map.get("idle/ev")?.warm);
+    done();
+    const b = await harness({ rootCompact: false, idleCompactMinutes: 5000 / MIN }, { storage, location: loc });
+    await until(() => b.compacted.length > 0);
+    assert.deepEqual(b.compacted, once, "restored by the next instance");
+    assert.equal(h.compacted.length, 0);
+    b.cleanup();
+  }
+}
+
+// 15. Compactions of evicted sessions and of restored entries are admitted one per 60 s in the whole
+//     process. Simulated time (timers and Date.now), so no minute is waited.
+{
+  // Timers fire 1 ms early, as Node's can by the wall clock. `advance` runs them in order and lets each one's work finish.
+  const fakeClock = () => {
+    const real = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, now: Date.now };
+    const start = real.now();
+    let now = start;
+    const timers = new Set();
+    globalThis.setTimeout = (fn, ms = 0) => { const timer = { fn, at: now + (ms > 1 ? ms - 1 : ms), _destroyed: false, unref() {} }; timers.add(timer); return timer; };
+    globalThis.clearTimeout = (timer) => { if (timer) { timer._destroyed = true; timers.delete(timer); } };
+    Date.now = () => now;
+    const settle = () => new Promise((r) => real.setTimeout(r, 5));
+    return {
+      start,
+      at: () => now - start,
+      async advance(ms) {
+        const end = now + ms;
+        await settle();
+        for (;;) {
+          const next = [...timers].sort((a, b) => a.at - b.at)[0];
+          if (!next || next.at > end) break;
+          clearTimeout(next);
+          now = Math.max(now, next.at);
+          next.fn();
+          await settle();
+        }
+        now = end;
+      },
+      restore() { globalThis.setTimeout = real.setTimeout; globalThis.clearTimeout = real.clearTimeout; Date.now = real.now; },
+    };
+  };
+  // One case: its own module instance (the next free slot is process-wide), clock, storage and record of compact calls.
+  const paced = async (run) => {
+    const plug = freshPlugin();
+    const clock = fakeClock(), storage = fakeStorage(), calls = [], all = [];
+    const open = async (directory, options = {}, flags = {}) => {
+      const h = await harness(options, { plug, storage, location: { directory }, contextFn: async () => [],
+        compactFn: ({ sessionID }) => { calls.push({ sessionID, at: clock.at() }); return {}; }, ...flags });
+      all.push(h);
+      return h;
+    };
+    const save = (id, directory, due) => storage.set(`idle/${id}`,
+      { dir: directory, child: false, model: ref("omni/router-gpt"), tokens: 150_000, due: clock.start + due });
+    // Compactions as [session, seconds], to the nearest second.
+    const seen = () => calls.map((c) => [c.sessionID, Math.round(c.at / 1000)]);
+    try { await run({ clock, storage, open, save, seen }); } finally { for (const h of all) h.cleanup(); clock.restore(); }
+  };
+  const checks = (h, id) => [h.waits.filter((w) => w === id).length, h.contexts.filter((c) => c.sessionID === id).length];
+  const big = () => body(150_000, { breakpoints: false });
+
+  // (a) evicted sessions with one deadline, in two instances; (g) each is checked at its deadline and once at its slot
+  await paced(async ({ clock, storage, open, seen }) => {
+    const options = { maxIdleMinutes: 10 };
+    const a = await open("/a", options), b = await open("/b", options);
+    for (const [h, id] of [[a, "a1"], [a, "a2"], [b, "b1"], [b, "b2"]]) await turn(h, id, "acme/messages-pro", body(150_000));
+    for (let i = 0; i < 16; i++) await turn(b, `filler-${i}`, "acme/messages-pro", body(10));
+    await clock.advance(10 * MIN - 1000);
+    assert.deepEqual(seen(), [], "nothing before the deadline");
+    const due = storage.map.get("idle/b2").due;
+    await clock.advance(2000);
+    assert.deepEqual(seen(), [["a1", 600]], "one admission at the deadline");
+    assert.equal(storage.map.get("idle/b2")?.due, due, "a waiting entry keeps its saved deadline");
+    await clock.advance(5 * MIN);
+    assert.deepEqual(seen(), [["a1", 600], ["a2", 660], ["b1", 720], ["b2", 780]], "one admission per 60 s, across instances");
+    for (const [h, id, n] of [[a, "a1", 1], [a, "a2", 2], [b, "b1", 2], [b, "b2", 2]]) {
+      assert.deepEqual(checks(h, id), [n, n], `${id}: waits and context reads, one per slot at most`);
+    }
+  });
+
+  // (b) restored overdue entries in two instances; a restored one that comes due meanwhile queues behind them;
+  //     (f) an ordinary timer is not delayed
+  await paced(async ({ clock, open, save, seen }) => {
+    for (const [id, directory] of [["a1", "/a"], ["a2", "/a"], ["b1", "/b"], ["b2", "/b"]]) await save(id, directory, -1000);
+    await save("future", "/a", 90_000);
+    const a = await open("/a", { idleCompactMinutes: 0.5 });
+    await open("/b");
+    await clock.advance(1000);
+    assert.deepEqual(seen(), [["a1", 0]], "overdue entries do not start together");
+    await turn(a, "live", "omni/router-gpt", big()); // ordinary root timer, 30 s from now
+    await clock.advance(5 * MIN);
+    assert.deepEqual(seen(), [["a1", 0], ["live", 31], ["a2", 60], ["b1", 120], ["b2", 180], ["future", 240]]);
+  });
+
+  // (c) busy at the first check, or at its slot: the re-armed check does not share a slot with another
+  await paced(async ({ clock, open, save, seen }) => {
+    for (const id of ["k1", "k2", "k3"]) await save(id, "/a", -1000);
+    await open("/a", { idleCompactMinutes: 1 }, { idleAt: {
+      k1: () => clock.start, // just went idle: its first check restarts the quiet period
+      k3: () => clock.start + (clock.at() < 30_000 ? -60 * MIN : 59_000), // ran again shortly before its slot at 60 s
+    } });
+    await clock.advance(10 * MIN);
+    assert.deepEqual(seen(), [["k2", 0], ["k1", 120], ["k3", 180]]);
+  });
+
+  // (d) new activity or a compaction while waiting cancels the wait; the others still are compacted, and the new
+  //     activity's ordinary timer is not paced
+  await paced(async ({ clock, open, save, seen }) => {
+    for (const id of ["d1", "d2", "d3", "d4"]) await save(id, "/a", -1000);
+    const h = await open("/a", { idleCompactMinutes: 0.5 });
+    await clock.advance(10_000);
+    await h.hooks.context(contextEvent("d2", "omni/router-gpt", big()));
+    await h.hooks.compaction(compactionEvent("d3", "omni/router-gpt", body(10)));
+    await clock.advance(10 * MIN);
+    assert.deepEqual(seen(), [["d1", 0], ["d2", 40], ["d4", 180]]);
+  });
+
+  // (e) unload while waiting keeps the persisted entry and does not compact
+  await paced(async ({ clock, storage, open, save, seen }) => {
+    for (const id of ["e1", "e2"]) await save(id, "/a", -1000);
+    const h = await open("/a");
+    await clock.advance(10_000);
+    const saved = storage.map.get("idle/e2");
+    h.cleanup();
+    await clock.advance(10 * MIN);
+    assert.deepEqual(seen(), [["e1", 0]]);
+    assert.deepEqual(storage.map.get("idle/e2"), saved, "the waiting entry stays persisted");
+  });
+
+  // (h) restored before the deadline (an evicted session, after a restart): paced too, in two instances
+  await paced(async ({ clock, open, save, seen }) => {
+    await save("h1", "/a", 90_000);
+    await save("h2", "/b", 90_000);
+    await open("/a");
+    await open("/b");
+    await clock.advance(89_000);
+    assert.deepEqual(seen(), [], "nothing before the deadline");
+    await clock.advance(5 * MIN);
+    assert.deepEqual(seen(), [["h1", 90], ["h2", 150]], "the first at its deadline, the next 60 s later");
+  });
+
+  // (i) a single restored entry with a free slot is admitted at its deadline
+  await paced(async ({ clock, open, save, seen }) => {
+    await save("i1", "/a", 90_000);
+    await open("/a");
+    await clock.advance(5 * MIN);
+    assert.deepEqual(seen(), [["i1", 90]]);
+  });
 }
 
 rmSync(dir, { recursive: true, force: true });

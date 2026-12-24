@@ -73,6 +73,9 @@ scopes:
 | `root` | Other root sessions | `idleCompactMinutes` (default 30) after the session's last activity |
 | `child` | Child sessions | `childIdleSeconds` (default 90) after the session's last activity |
 
+A session that the plugin stopped warming to make room for another one keeps its `warm` deadline, but the log shows it
+with scope `root`. It can also start later than its deadline (see [Limits](#limits)).
+
 Each compaction waits until the session is idle. The plugin drops the compaction if the session has new activity in the
 meantime. If the session went idle less than a quiet period ago, the plugin waits for the rest of that period.
 
@@ -268,7 +271,7 @@ like this:
 | `maxIdleMinutes` | number | `50` | Stop warming this long after the last real request. Must be above 0 and below 1440. |
 | `nativeWarmPrompt` | string | OpenCode's keep-alive prompt | The prompt of OpenCode's own warm requests. Change it only if you changed `warming.prompt` in OpenCode. |
 | `compactOnIdle` | boolean | `true` | Compact `warm` and `root` scope sessions when idle. |
-| `rootCompact` | boolean | `true` | Compact root sessions that the plugin does not warm. |
+| `rootCompact` | boolean | `true` | Compact root sessions that the plugin does not warm. With `false`, a session that it warmed and then dropped (see [Limits](#limits)) is still compacted. |
 | `idleCompactMinutes` | number | `30` | `root` scope: minutes after the last activity. Must be above 0 and below 60. |
 | `childCompact` | boolean | `true` | Compact child sessions when quiet. |
 | `childIdleSeconds` | number | `90` | `child` scope: quiet seconds after the last activity. Must be above 0 and below 86400. |
@@ -338,8 +341,20 @@ This is a keep-alive request. Do not perform any work or use tools. Reply with e
 - **Warm timers live in memory.** They are lost when OpenCode unloads the plugin (a restart, or the folder's idle
   timeout).
 - **Idle-compaction deadlines persist** in `ctx.storage`. When OpenCode loads the plugin again for the same folder, it
-  re-arms them (log event `compact.rearmed`). It removes deadlines that are more than 60 minutes past due without
-  compacting.
+  re-arms them (log event `compact.rearmed`). When it loads a deadline that is already more than 60 minutes past
+  due, it removes it without compacting.
+- **The plugin warms at most 16 sessions at once.** When one more session needs warming, the plugin stops warming the
+  one whose last real request is oldest. OpenCode's own warming is not affected. The dropped session keeps its
+  compaction deadline: `maxIdleMinutes` after its last real request. The usual checks still apply then.
+- **Some idle compactions wait for a turn.** Two groups share one queue for all folders of the OpenCode process:
+  sessions dropped from those 16, and all deadlines that the plugin restored when it loaded. The plugin sends about one
+  of their compaction requests per minute, so their deadline is the earliest time. If 60 of them are due at once, the
+  last request goes out about an hour after the first. This makes bursts smaller. It does not guarantee that you stay
+  under a provider's rate limit, because other compactions and requests do not use the queue.
+- **An unload stops the wait.** With the default settings, a session reaches its deadline 10 minutes before OpenCode
+  can unload its folder. If the folder is unloaded while a session waits, that session is not compacted until the
+  plugin loads again for the folder, and not at all if its deadline is then more than 60 minutes past. Raise
+  `experimental.location_idle_timeout` if you often have many idle sessions.
 - **`compact.idle` in the log** means that OpenCode accepted the compaction request. It does not mean that the
   compaction finished.
 - **One OpenCode server per host.** Two servers that share one database also share the stored deadlines. When
