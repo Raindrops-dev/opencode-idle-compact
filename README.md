@@ -168,7 +168,8 @@ the whole context.
 - The plugin is in daily use on OpenCode 2.2.6 and 2.3.0. Earlier 2.x releases are untested.
 - The default pricing of the summary read assumes that OpenCode's compaction reuses the cache. OpenCode has done this
   since v2.1.0 ([anomalyco/opencode#57091](https://github.com/anomalyco/opencode/pull/57091)).
-- **No npm dependencies.** The plugin uses only Node.js built-in modules (`node:fs`, `node:os`, `node:path`).
+- **No npm dependencies.** The plugin uses only Node.js built-in modules (`node:crypto`, `node:fs`,
+  `node:os`, `node:path`).
 
 The plugin uses these parts of the plugin context (`ctx`):
 
@@ -301,8 +302,8 @@ This is a keep-alive request. Do not perform any work or use tools. Reply with e
   cold write of the context, and warming continues. A miss does not stop warming; a failed warm or an HTTP error reply
   (for example 429 rate limit or 503) does.
 - **At most 12 warms per idle stretch**, whatever the timing options say.
-- **No retries.** The plugin stops warming a session after a failed warm or an error reply, and it tells OpenCode not
-  to retry a warm.
+- **No retries of warms.** The plugin stops warming a session after a failed warm or an error reply, and it tells
+  OpenCode not to retry a warm.
 - **Flat-rate routes.** List every route billed per request or by subscription in `flatRate`. The catalog prices do
   not show that you pay per request, and a model with no prices compacts on size alone by default. `flatRate` stops
   compaction only: the TTL rewrite and warms still happen on those routes. If warms cost you per request, set
@@ -312,10 +313,11 @@ This is a keep-alive request. Do not perform any work or use tools. Reply with e
 
 ## Privacy
 
-- **Memory.** To send warms, the plugin keeps the last request body of up to 16 sessions in memory. It also keeps the
-  whole last request body except the conversation (for example the system prompt, the tools and every other field) of
-  up to 32 sessions. It copies the system prompt, the tools and the thinking settings from it into OpenCode's own warm
-  requests, under the conditions in [OpenCode's own cache settings](#opencodes-own-cache-settings).
+- **Memory.** To send warms, the plugin keeps the last request body of up to 16 sessions per folder in memory (see
+  [Limits](#limits) for other ways to install it). It also keeps the whole last request body except the conversation
+  (for example the system prompt, the tools and every other field) of up to 32 sessions per folder. It copies the
+  system prompt, the tools and the thinking settings from it into OpenCode's own warm requests, under the conditions
+  in [OpenCode's own cache settings](#opencodes-own-cache-settings).
 - **Storage.** For each pending idle compaction, the plugin stores the folder, the workspace ID, the scope flags,
   the model, the token count, where that count came from and the deadline in `ctx.storage`. It stores no prompt or
   reply text there.
@@ -343,16 +345,27 @@ This is a keep-alive request. Do not perform any work or use tools. Reply with e
 - **Idle-compaction deadlines persist** in `ctx.storage`. When OpenCode loads the plugin again for the same folder, it
   re-arms them (log event `compact.rearmed`). When it loads a deadline that is already more than 60 minutes past
   due, it removes it without compacting.
-- **The plugin warms at most 16 sessions at once.** When one more session needs warming, the plugin stops warming the
-  one whose last real request is oldest. OpenCode's own warming is not affected. The dropped session keeps its
-  compaction deadline: `maxIdleMinutes` after its last real request. The usual checks still apply then.
+- **The plugin warms at most 16 sessions per folder at once.** This holds when it is installed from a local path, as
+  in this README: OpenCode then loads a separate copy for each folder. Installed as a package, one copy can serve
+  several folders, which then share the 16. When one more session needs warming, the plugin stops warming the one
+  whose last real request is oldest. OpenCode's own warming is not affected. The dropped session keeps its compaction
+  deadline: `maxIdleMinutes` after its last real request. The usual checks still apply then.
 - **Some idle compactions wait for a turn.** Two groups share one queue for all folders of the OpenCode process:
-  sessions dropped from those 16, and all deadlines that the plugin restored when it loaded. The plugin sends about one
-  of their compaction requests per minute, so their deadline is the earliest time. If 60 of them are due at once, the
-  last request goes out about an hour after the first. This makes bursts smaller. It does not guarantee that you stay
-  under a provider's rate limit, because other compactions and requests do not use the queue.
-- **An unload stops the wait.** With the default settings, a session reaches its deadline 10 minutes before OpenCode
-  can unload its folder. If the folder is unloaded while a session waits, that session is not compacted until the
+  sessions dropped from warming, and all deadlines that the plugin restored when it loaded. The plugin sends about one
+  of their compaction requests every 32 seconds, so their deadline is the earliest time. If 60 of them are due at once
+  and take consecutive turns, the last request goes out about half an hour after the first. This makes bursts smaller.
+  It does not guarantee that you stay under a provider's rate limit: other compactions and requests do not use the
+  queue, slow checks or a pause of the host can bring two requests closer together, and so can a queue longer than 24
+  hours (2,700 turns).
+- **A failed check is repeated once, and only in this queue.** Before a compaction, the plugin waits until OpenCode
+  reports the session idle. If that call fails for a session in the queue and nothing changed meanwhile, the plugin
+  checks the session once more in a new turn, at least 32 seconds later. After a second failure, or a first one for a
+  session outside the queue, it plans no further retry. New activity, or a successful warm by OpenCode for a session
+  that the plugin still warms, can plan a new check. A saved deadline stays and is restored when the plugin next loads
+  for that folder, unless it is then more than 60 minutes past.
+- **An unload stops the wait.** With the default settings, a session that the plugin warms reaches its deadline
+  50 minutes after its last real request. OpenCode can unload its folder 60 minutes after the last durable session event
+  there. If the folder is unloaded while a session waits, that session is not compacted until the
   plugin loads again for the folder, and not at all if its deadline is then more than 60 minutes past. Raise
   `experimental.location_idle_timeout` if you often have many idle sessions.
 - **`compact.idle` in the log** means that OpenCode accepted the compaction request. It does not mean that the

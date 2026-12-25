@@ -60,11 +60,14 @@ function fakeStorage(pageSize = 2) {
 // Separate module instances, loaded up front: an import inside a case would eat its timing margins.
 const spares = [];
 for (let i = 0; i < 128; i++) spares.push((await import(`../index.js?${i}`)).default);
-const freshPlugin = () => spares.pop() ?? assert.fail("load more module instances");
+const copy = () => spares.pop() ?? assert.fail("load more module instances");
+// The next free paced slot is shared by all module copies: each case starts with a free one, like a new process.
+const PACE = Symbol.for("anthropic-cache.pace");
+const freshPlugin = () => { delete globalThis[PACE]; return copy(); };
 
 async function harness(options = {}, { parents = {}, waitFor, genText, idleAt = {}, storage, location, compactFn, contextFn, plug } = {}) {
   // With entries to restore, an instance gets its own module, like a new process: restores take process-wide slots.
-  plug ??= storage?.map.size ? freshPlugin() : plugin;
+  if (!plug) { delete globalThis[PACE]; plug = storage?.map.size ? copy() : plugin; }
   const logFile = join(dir, `log-${Math.random()}.jsonl`);
   const hooks = {}, generated = [], compacted = [], texts = [], waits = [], contexts = [];
   const ctx = {
@@ -1573,8 +1576,9 @@ function fakeCore() {
   }
 }
 
-// 15. Compactions of evicted sessions and of restored entries are admitted one per 60 s in the whole
+// 15. Compactions of evicted sessions and of restored entries are admitted one per 32 s in the whole
 //     process. Simulated time (timers and Date.now), so no minute is waited.
+//     16. (inside, same clock) Activity during the warm final tick's reads, and a failed wait.
 {
   // Timers fire 1 ms early, as Node's can by the wall clock. `advance` runs them in order and lets each one's work finish.
   const fakeClock = () => {
@@ -1602,10 +1606,11 @@ function fakeCore() {
         }
         now = end;
       },
+      pending: () => timers.size,
       restore() { globalThis.setTimeout = real.setTimeout; globalThis.clearTimeout = real.clearTimeout; Date.now = real.now; },
     };
   };
-  // One case: its own module instance (the next free slot is process-wide), clock, storage and record of compact calls.
+  // One case: its own module instance and free slot, clock, storage and record of compact calls.
   const paced = async (run) => {
     const plug = freshPlugin();
     const clock = fakeClock(), storage = fakeStorage(), calls = [], all = [];
@@ -1619,10 +1624,26 @@ function fakeCore() {
       { dir: directory, child: false, model: ref("omni/router-gpt"), tokens: 150_000, due: clock.start + due });
     // Compactions as [session, seconds], to the nearest second.
     const seen = () => calls.map((c) => [c.sessionID, Math.round(c.at / 1000)]);
-    try { await run({ clock, storage, open, save, seen }); } finally { for (const h of all) h.cleanup(); clock.restore(); }
+    try { await run({ clock, storage, open, save, seen, raw: () => calls.map((c) => c.at) }); } finally { for (const h of all) h.cleanup(); clock.restore(); }
   };
   const checks = (h, id) => [h.waits.filter((w) => w === id).length, h.contexts.filter((c) => c.sessionID === id).length];
   const big = () => body(150_000, { breakpoints: false });
+
+  // (0) raw admission times of five sessions due at once: no three starts within 60 s, also when the reads of one of them,
+  //     at its slot, take 2 s
+  await paced(async ({ clock, open, save, raw }) => {
+    for (const id of ["g1", "g2", "g3", "g4", "g5"]) await save(id, "/a", -1000);
+    const h = await open("/a");
+    const get = h.ctx.session.get;
+    h.ctx.session.get = async (input) => {
+      if (input.sessionID === "g2" && clock.at() > 10_000) await new Promise((r) => setTimeout(r, 2000));
+      return get(input);
+    };
+    await clock.advance(10 * MIN);
+    const at = raw();
+    assert.equal(at.length, 5);
+    for (let i = 2; i < at.length; i++) assert.ok(at[i] - at[i - 2] > 60_000, `three admissions within 60 s: ${at.slice(i - 2, i + 1)}`);
+  });
 
   // (a) evicted sessions with one deadline, in two instances; (g) each is checked at its deadline and once at its slot
   await paced(async ({ clock, storage, open, seen }) => {
@@ -1637,7 +1658,7 @@ function fakeCore() {
     assert.deepEqual(seen(), [["a1", 600]], "one admission at the deadline");
     assert.equal(storage.map.get("idle/b2")?.due, due, "a waiting entry keeps its saved deadline");
     await clock.advance(5 * MIN);
-    assert.deepEqual(seen(), [["a1", 600], ["a2", 660], ["b1", 720], ["b2", 780]], "one admission per 60 s, across instances");
+    assert.deepEqual(seen(), [["a1", 600], ["a2", 632], ["b1", 664], ["b2", 696]], "one admission per 32 s, across instances");
     for (const [h, id, n] of [[a, "a1", 1], [a, "a2", 2], [b, "b1", 2], [b, "b2", 2]]) {
       assert.deepEqual(checks(h, id), [n, n], `${id}: waits and context reads, one per slot at most`);
     }
@@ -1654,18 +1675,18 @@ function fakeCore() {
     assert.deepEqual(seen(), [["a1", 0]], "overdue entries do not start together");
     await turn(a, "live", "omni/router-gpt", big()); // ordinary root timer, 30 s from now
     await clock.advance(5 * MIN);
-    assert.deepEqual(seen(), [["a1", 0], ["live", 31], ["a2", 60], ["b1", 120], ["b2", 180], ["future", 240]]);
+    assert.deepEqual(seen(), [["a1", 0], ["live", 31], ["a2", 32], ["b1", 64], ["b2", 96], ["future", 128]]);
   });
 
   // (c) busy at the first check, or at its slot: the re-armed check does not share a slot with another
   await paced(async ({ clock, open, save, seen }) => {
     for (const id of ["k1", "k2", "k3"]) await save(id, "/a", -1000);
-    await open("/a", { idleCompactMinutes: 1 }, { idleAt: {
+    await open("/a", { idleCompactMinutes: 0.5 }, { idleAt: {
       k1: () => clock.start, // just went idle: its first check restarts the quiet period
-      k3: () => clock.start + (clock.at() < 30_000 ? -60 * MIN : 59_000), // ran again shortly before its slot at 60 s
+      k3: () => clock.start + (clock.at() < 16_000 ? -60 * MIN : 31_000), // ran again shortly before its slot at 32 s
     } });
     await clock.advance(10 * MIN);
-    assert.deepEqual(seen(), [["k2", 0], ["k1", 120], ["k3", 180]]);
+    assert.deepEqual(seen(), [["k2", 0], ["k1", 64], ["k3", 96]]);
   });
 
   // (d) new activity or a compaction while waiting cancels the wait; the others still are compacted, and the new
@@ -1677,7 +1698,7 @@ function fakeCore() {
     await h.hooks.context(contextEvent("d2", "omni/router-gpt", big()));
     await h.hooks.compaction(compactionEvent("d3", "omni/router-gpt", body(10)));
     await clock.advance(10 * MIN);
-    assert.deepEqual(seen(), [["d1", 0], ["d2", 40], ["d4", 180]]);
+    assert.deepEqual(seen(), [["d1", 0], ["d2", 40], ["d4", 96]]);
   });
 
   // (e) unload while waiting keeps the persisted entry and does not compact
@@ -1701,7 +1722,7 @@ function fakeCore() {
     await clock.advance(89_000);
     assert.deepEqual(seen(), [], "nothing before the deadline");
     await clock.advance(5 * MIN);
-    assert.deepEqual(seen(), [["h1", 90], ["h2", 150]], "the first at its deadline, the next 60 s later");
+    assert.deepEqual(seen(), [["h1", 90], ["h2", 122]], "the first at its deadline, the next 32 s later");
   });
 
   // (i) a single restored entry with a free slot is admitted at its deadline
@@ -1710,6 +1731,187 @@ function fakeCore() {
     await open("/a");
     await clock.advance(5 * MIN);
     assert.deepEqual(seen(), [["i1", 90]]);
+  });
+
+  // (j) one module copy per folder, as OpenCode loads a local plugin: the folders still share one queue
+  await paced(async ({ clock, open, save, seen }) => {
+    const folders = { "/a": ["a1", "a2"], "/b": ["b1", "b2"], "/c": ["c1"] };
+    for (const [directory, ids] of Object.entries(folders)) for (const id of ids) await save(id, directory, -1000);
+    for (const directory of Object.keys(folders)) await open(directory, {}, { plug: copy() });
+    await clock.advance(5 * MIN);
+    assert.deepEqual(seen(), [["a1", 0], ["a2", 32], ["b1", 64], ["b2", 96], ["c1", 128]]);
+  });
+
+  // (k) a shared value that is no slot of the next day (not an object, no number, over 24 h ahead) counts as free
+  for (const left of [() => 7, () => null, () => ({ next: "1" }), (now) => ({ next: now + 25 * 60 * MIN })]) {
+    await paced(async ({ clock, open, save, seen }) => {
+      globalThis[PACE] = left(clock.start);
+      for (const id of ["v1", "v2"]) await save(id, "/a", -1000);
+      await open("/a");
+      await clock.advance(5 * MIN);
+      assert.deepEqual(seen(), [["v1", 0], ["v2", 32]], `left behind: ${JSON.stringify(left(0))}`);
+    });
+  }
+
+  // (l) a backlog longer than an hour (150 sessions, 80 minutes) stays one queue: no two share a slot
+  await paced(async ({ clock, open, save, seen }) => {
+    const folders = ["/a", "/b", "/c", "/d", "/e"];
+    for (let i = 0; i < 150; i++) await save(`q${i}`, folders[i % folders.length], -1000);
+    for (const directory of folders) await open(directory, {}, { plug: copy() });
+    await clock.advance(90 * MIN);
+    assert.equal(new Set(seen().map(([id]) => id)).size, 150, "all compacted");
+    assert.deepEqual(seen().map(([, at]) => at), Array.from({ length: 150 }, (_, i) => i * 32), "one start per 32 s");
+  });
+
+  // 16. A real request while the warm final tick (at 600 s) is held in a read keeps its own warm record and timer:
+  //     still warmed, compacted once at its new deadline, not at the old one. Without `session.context` the wait is
+  //     awaited after the catalog read's check, like the get.
+  for (const [read, flags] of [["wait", { contextFn: undefined }], ["wait", {}], ["get", {}]]) {
+    await paced(async ({ clock, open, seen }) => {
+      let held, release;
+      const what = `${read}${"contextFn" in flags ? " without session.context" : ""}`;
+      const h = await open("/a", { warmAfterMinutes: 4, maxIdleMinutes: 10 }, { ...flags, waitFor: () => (read === "wait" ? held : undefined) });
+      await turn(h, "w", "acme/messages-pro", body(150_000));
+      await clock.advance(10 * MIN - 1000);
+      assert.equal(h.generated.length, 2, `${what}: warmed at 4 and 8 min`);
+      held = new Promise((r) => { release = r; });
+      const get = h.ctx.session.get;
+      if (read === "get") h.ctx.session.get = async (input) => { await held; return get(input); };
+      await clock.advance(1000);
+      assert.equal(h.waits.length, 1, `${what}: the final tick is under way`);
+      await turn(h, "w", "acme/messages-pro", body(150_000));
+      release();
+      h.ctx.session.get = get;
+      await clock.advance(1000);
+      assert.deepEqual(seen(), [], `${what}: nothing at the old deadline`);
+      assert.doesNotMatch(h.log(), /"warm\.stop"/, `${what}: the new warm record stays`);
+      await clock.advance(10 * MIN - 2000);
+      assert.equal(h.generated.length, 4, `${what}: the new record is warmed again`);
+      assert.deepEqual(seen(), [], `${what}: nothing before the new deadline`);
+      await clock.advance(20 * MIN);
+      assert.deepEqual(seen(), [["w", 1200]], `${what}: one compaction, at the new deadline`);
+    });
+  }
+
+  // A failed wait (thrown while `fail(sessionID, time)` is true) for three restored entries, slots at 0, 32 and 64 s.
+  const failing = (fail, then) => paced(async ({ clock, storage, open, save, seen }) => {
+    for (const id of ["r1", "r2", "r3"]) await save(id, "/a", -1000);
+    const h = await open("/a", {}, { waitFor: (id) => { if (fail(id, clock.at())) throw new Error("wait unavailable"); } });
+    await clock.advance(1000);
+    const saved = storage.map.get("idle/r2");
+    await clock.advance(10 * MIN);
+    then({ clock, storage, h, saved, seen: seen(), waits: h.waits.filter((w) => w === "r2").length });
+  });
+  // fails once at its reserved slot (32 s): retried at 64 s, which r3 holds, so compacted in the next slot
+  let fails = 1;
+  await failing((id, at) => id === "r2" && at > 10_000 && fails-- > 0, ({ seen, waits }) => {
+    assert.deepEqual(seen, [["r1", 0], ["r3", 64], ["r2", 96]], "the retry takes its own slot: never two in one");
+    assert.equal(waits, 4, "deadline, failed slot, retry, the retry's slot");
+  });
+  // fails twice (the slot, then the retry): no compaction, the saved deadline kept, no further timer
+  fails = 2;
+  await failing((id, at) => id === "r2" && at > 10_000 && fails-- > 0, ({ clock, storage, saved, seen, waits }) => {
+    assert.deepEqual(seen, [["r1", 0], ["r3", 64]], "two failures: not compacted");
+    assert.equal(waits, 3, "one retry only");
+    assert.deepEqual(storage.map.get("idle/r2"), saved, "the saved deadline stays");
+    assert.equal(clock.pending(), 0, "no further timer");
+  });
+  // fails at the slot and again at the retry's own slot, with a good check between: still only one retry
+  await failing((id, at) => id === "r2" && ((at > 10_000 && at < 40_000) || at > 80_000), ({ clock, seen, waits }) => {
+    assert.deepEqual(seen, [["r1", 0], ["r3", 64]]);
+    assert.equal(waits, 4, "no second retry");
+    assert.equal(clock.pending(), 0);
+  });
+
+  // a single restored entry, or an evicted session, whose wait fails once at its deadline is compacted one gap later
+  await paced(async ({ clock, open, save, seen }) => {
+    await save("s1", "/a", 90_000);
+    let fails = 1;
+    await open("/a", {}, { waitFor: () => { if (fails-- > 0) throw new Error("wait unavailable"); } });
+    await clock.advance(10 * MIN);
+    assert.deepEqual(seen(), [["s1", 122]], "compacted at the retry, 32 s later");
+  });
+  await paced(async ({ clock, open, seen }) => {
+    let fails = 1;
+    const h = await open("/a", { maxIdleMinutes: 10 }, { waitFor: (id) => { if (id === "e" && fails-- > 0) throw new Error("wait unavailable"); } });
+    await turn(h, "e", "acme/messages-pro", body(150_000));
+    for (let i = 0; i < 16; i++) await turn(h, `filler-${i}`, "acme/messages-pro", body(10));
+    await clock.advance(20 * MIN);
+    assert.deepEqual(seen(), [["e", 632]], "evicted session: compacted at the retry");
+  });
+
+  // a warm final tick still held in its wait when the session is evicted does not use the evicted check's one retry
+  await paced(async ({ clock, open, seen }) => {
+    let reject, waits = 0;
+    const h = await open("/a", { maxIdleMinutes: 10 }, { contextFn: undefined, waitFor: (id) => {
+      if (id !== "e") return;
+      waits += 1;
+      if (waits === 1) return new Promise((_, r) => { reject = r; }); // the warm tick's
+      if (waits === 2) throw new Error("wait unavailable"); // the first evicted check's
+    } });
+    await turn(h, "e", "acme/messages-pro", body(150_000));
+    await clock.advance(10 * MIN);
+    for (let i = 0; i < 16; i++) await turn(h, `filler-${i}`, "acme/messages-pro", body(10));
+    reject(new Error("wait unavailable"));
+    await clock.advance(5 * MIN);
+    assert.deepEqual(seen(), [["e", 632]], "the evicted check keeps its own retry");
+    assert.equal(waits, 3);
+  });
+
+  // newer activity while `session.compact` is held: its saved deadline stays, whether the old call succeeds or conflicts
+  for (const outcome of ["success", "conflict"]) {
+    await paced(async ({ clock, storage, open, seen }) => {
+      let release;
+      const h = await open("/a", { idleCompactMinutes: 0.5 });
+      const compact = h.ctx.session.compact;
+      h.ctx.session.compact = async (input) => {
+        const res = await compact(input);
+        if (release) return res; // only the first call is held
+        await new Promise((r) => { release = r; });
+        if (outcome === "conflict") throw Object.assign(new Error(""), { _tag: "Session.CompactionConflictError" });
+        return res;
+      };
+      await turn(h, "n", "omni/router-gpt", big());
+      await clock.advance(40_000);
+      await turn(h, "n", "omni/router-gpt", big());
+      release();
+      await clock.advance(1000);
+      assert.equal(storage.map.get("idle/n")?.due, clock.start + 70_000, `${outcome}: the newer deadline stays saved`);
+      await clock.advance(10 * MIN);
+      assert.deepEqual(seen(), [["n", 30], ["n", 70]], `${outcome}: one compaction at the new deadline`);
+      assert.equal(storage.map.has("idle/n"), false);
+    });
+  }
+
+  // new activity, a compaction or unload while the failing wait is pending: no retry, and a new activity keeps its timer
+  for (const [name, cancel, want] of [
+    ["new activity", (h) => h.hooks.context(contextEvent("c1", "omni/router-gpt", big())), [["c1", 30]]],
+    ["compaction", (h) => h.hooks.compaction(compactionEvent("c1", "omni/router-gpt", body(10))), []],
+    ["unload", (h) => h.cleanup(), []],
+  ]) {
+    await paced(async ({ clock, open, save, seen }) => {
+      await save("c1", "/a", -1000);
+      let fail;
+      const h = await open("/a", { idleCompactMinutes: 0.5 }, { contextFn: undefined,
+        waitFor: () => (fail ? undefined : new Promise((_, reject) => { fail = reject; })) });
+      await clock.advance(0);
+      await cancel(h);
+      fail(new Error("wait unavailable"));
+      await clock.advance(0);
+      assert.equal(clock.pending(), want.length, `${name}: no retry timer`);
+      await clock.advance(10 * MIN);
+      assert.deepEqual(seen(), want, name);
+    });
+  }
+
+  // not paced (an ordinary root timer): a failed wait is not retried
+  await paced(async ({ clock, open, seen }) => {
+    const h = await open("/a", { idleCompactMinutes: 0.5 }, { waitFor: () => { throw new Error("wait unavailable"); } });
+    await turn(h, "u1", "omni/router-gpt", big());
+    await clock.advance(10 * MIN);
+    assert.deepEqual(seen(), []);
+    assert.equal(h.waits.length, 1);
+    assert.equal(clock.pending(), 0);
   });
 }
 

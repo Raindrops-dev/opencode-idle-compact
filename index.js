@@ -29,12 +29,14 @@
 //   warm   a plugin-warmed session, at the final tick: min(next warm, last real request + maxIdleMinutes)
 //   root   any other root session, `idleCompactMinutes` after its last `context` event
 //   child  a child (subagent) session, `childIdleSeconds` after its last `context` event
-// At most 16 sessions are warmed at once (their last request body is held). The one whose last eligible real request is
+// At most 16 sessions per folder are warmed at once (their last request body is held): OpenCode imports a local plugin
+// fresh for each folder, so each folder has its own copy of this module. The one whose last eligible real request is
 // oldest is evicted: the plugin's own replays end (OpenCode's native warms do not), and it is still compacted at last
 // real request + maxIdleMinutes or later (see the gap below), by the plugin instance that warmed it.
-// Gap: idle compactions of evicted sessions, and of every entry restored from storage, are admitted one per 60 s in
-// the whole process; their saved deadline is the earliest time. One that finds the slot taken reserves the next and is
-// checked again then. Other idle timers are not paced.
+// Gap: idle compactions of evicted sessions, and of every entry restored from storage, are admitted about one per 32 s in
+// the whole process (all module copies share the next free slot); their saved deadline is the earliest time. One that
+// finds the slot taken reserves the next and is checked again then. A failed `session.wait` for one of them is retried
+// once, one gap later, if its check is still current. Other idle timers are not paced.
 // All are queued (`delivery: "queue"`), wait for the session to be idle, and are dropped if the session saw new real
 // activity meanwhile. Size comes from the last primary response's input (including cache writes/reads) plus output;
 // without usable usage, fall back to ~4 chars/token over system and messages, replaced at the idle check by the usage
@@ -100,19 +102,21 @@ import { dirname, join } from "node:path";
 
 const ID = "anthropic-cache";
 // Each entry holds the session's last request body (up to a few MB at 1M context); oldest evicted (warming ends, its
-// idle compaction stays: `evicted`).
+// idle compaction stays: `evicted`). Per folder: one module copy each.
 const MAX_SESSIONS = 16;
 const MAX_WARMS = 12; // hard cap on billed replays per idle stretch, whatever the timing options say
 const sessions = new Map(); // sessionID -> { ctx, owned, url, text, model, lastActive, touched, timer, warms, evicted }
 const warming = new Set(); // sessionIDs whose warm carrier is in flight
 
 const MIN = 60_000;
-// Gap between paced idle compactions: some providers limit uncached input tokens per minute, and a large summary can use
-// a big part of that.
-const PACE_GAP = MIN;
-// shortcut: process-wide next free slot; a session that drops out (activity, compaction, busy, skip, unload) leaves its
-// slot unused, hand slots back if that delays others noticeably.
-let nextPaced = 0;
+// Gap between paced idle compactions: some providers limit uncached input tokens per minute, and a large summary can use a
+// big part of that. 32 s leaves room for a third start that is 1 s early (the slot check allows that) and for short reads:
+// three starts then stay more than 60 s apart. Not a guarantee: slow reads (3 s or more) or a host pause can bunch them.
+const PACE_GAP = 32_000;
+// The next free slot is `globalThis[PACE].next`: module variables are per folder, this is per process.
+// shortcut: a session that drops out (activity, compaction, busy, skip, unload) leaves its slot unused, hand slots back
+// if that delays others noticeably.
+const PACE = Symbol.for("anthropic-cache.pace");
 const FRAME_FIELDS = ["system", "instructions", "systemInstruction", "tools", "thinking"]; // what a cached prefix depends on
 const NATIVE_PROMPT = "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK";
 const CATALOG_TTL = 10 * MIN; // catalog refresh interval
@@ -346,7 +350,8 @@ export default {
     const MAX_FRAMES = 32;
     const frames = new Map(); // sessionID -> { url, key, rest }: last real request minus its conversation
     // slot: set only for a paced session (evicted, or restored from storage); 0 = no slot reserved yet, else its time.
-    const track = new Map(); // sessionID -> { seq, timer, due, slot, child, warm, model, tokens, compacted }: idle-compaction state per session
+    // retried: the seq whose one retry of a failed wait is used.
+    const track = new Map(); // sessionID -> { seq, timer, due, slot, retried, child, warm, model, tokens, compacted }: idle-compaction state per session
     const live = new Set(); // sessionIDs touched or compacted on this instance: restore scan skips them
     const ops = new Map(); // sessionID -> tail Promise of serialized storage writes/removes
     const dir = ctx.location?.directory, ws = ctx.location?.workspaceID;
@@ -500,10 +505,23 @@ export default {
       }
       // The quiet period counts from idle: if the session was still busy, restart a full period after it settles.
       const waited = await w;
-      if (!waited.ok) return skip("wait failed");
+      if (!waited.ok) {
+        // A paced check gets one retry under the same record and seq; a second failure leaves the saved deadline.
+        // A warm tick never does: if its session was evicted meanwhile, the paced timer and its retry are not the tick's.
+        if (scope !== "warm" && track.get(sessionID) === t && t.seq === seq && t.slot !== undefined && t.retried !== seq) {
+          t.retried = seq;
+          t.slot = 0; // the retry takes its own slot
+          clearTimeout(t.timer);
+          t.timer = setTimeout(() => void idleCompact(sessionID, scope, seq), PACE_GAP);
+          t.timer.unref?.();
+        }
+        return skip("wait failed");
+      }
       const quiet = scope === "child" ? opt.childIdleMs : opt.idleCompactMs;
       // Core's exact signal: `time.idle` is when the session's execution last ended.
       const info = await Promise.resolve(ctx.session.get?.({ sessionID })).catch(() => undefined);
+      // A request that arrived during the reads may have stored a new warm record: never stop or compact that one.
+      if (scope === "warm" && sessions.get(sessionID) !== s) return skip("superseded");
       if (track.get(sessionID) !== t || t.seq !== seq) {
         if (scope === "warm") stop(sessionID, "new activity"); // the root idle timer armed by that activity takes over
         return skip("new activity");
@@ -525,8 +543,11 @@ export default {
       if (t.slot !== undefined) {
         const now = Date.now();
         if (!t.slot) {
-          t.slot = Math.max(now, nextPaced);
-          nextPaced = t.slot + PACE_GAP;
+          let pace = globalThis[PACE];
+          if (!pace || typeof pace !== "object") pace = globalThis[PACE] = {};
+          // A time more than 24 hours ahead (2,700 slots) is taken as broken and counts as free; a longer queue shares slots.
+          t.slot = Number.isFinite(pace.next) && pace.next > now && pace.next - now <= 24 * 60 * MIN ? pace.next : now;
+          pace.next = t.slot + PACE_GAP;
         }
         if (t.slot - now > 1000) { // 1 s: a timer can fire a little early by the wall clock
           clearTimeout(t.timer);
@@ -539,13 +560,14 @@ export default {
       t.compacted = true;
       // One id per idle stretch: a second process that fires the same persisted deadline sends the same id.
       const id = typeof idleAt === "number" && Number.isFinite(idleAt) ? idleCompactID(sessionID, idleAt) : undefined;
+      const stale = () => track.get(sessionID) !== t || t.seq !== seq;
       try {
         const res = await ctx.session.compact({ sessionID, ...(id && { id }), delivery: "queue" });
-        dropIdle(sessionID);
+        if (!stale()) dropIdle(sessionID); // newer activity owns the saved deadline
         log({ event: "compact.idle", sessionID, scope, estimatedTokens, inboxID: res?.id ?? id, ...(basis && { basis }) });
       } catch (error) {
         if (isCompactionConflict(error)) { // this idle stretch was already compacted, by another process
-          dropIdle(sessionID);
+          if (!stale()) dropIdle(sessionID);
           return log({ event: "compact.duplicate", sessionID, scope, inboxID: id });
         }
         t.compacted = false;
@@ -553,8 +575,7 @@ export default {
       }
     };
     // Eviction ends warming, not the idle compaction: compact at the deadline `primary` saved. Not through `armIdle`, which
-    // applies rootCompact and saves the entry as not warmed. No deadline: nothing. `idleCompact` still checks
-    // everything else.
+    // applies rootCompact and saves the entry as not warmed. No deadline: nothing. `idleCompact` still checks everything else.
     const compactEvicted = (sessionID) => {
       const t = track.get(sessionID);
       if (t?.due === undefined) return;
