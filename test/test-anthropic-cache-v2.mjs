@@ -1,7 +1,7 @@
 // Offline acceptance test for index.js. No network: a fake plugin context records hooks.
 // The model catalog (ctx.model.list) decides what the plugin does with a route; idle/child compaction and native-warming
-// coordination are covered in scripts/test-anthropic-cache-v2-compaction.mjs.
-// Run: node scripts/test-anthropic-cache-v2.mjs
+// coordination are covered in test/test-anthropic-cache-v2-compaction.mjs.
+// Run: npm test
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

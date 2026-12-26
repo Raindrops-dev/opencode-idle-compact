@@ -61,6 +61,9 @@ plugin does not check whether a warm read the cache. Nothing is added to the ses
   such a request. Adaptive thinking is warmed.
 - To send a warm, the plugin calls `session.generate` with OpenCode's keep-alive prompt. It replaces the request body
   on its way out, so the request goes through OpenCode with its normal sign-in.
+- Before each warm, the plugin reads the session. If that read fails, or the session has moved to another folder, it
+  sends no warm and stops warming the session. The planned compaction stays, subject to the usual checks at its
+  deadline.
 
 ### 3. Idle compaction
 
@@ -74,7 +77,8 @@ scopes:
 | `child` | Child sessions | `childIdleSeconds` (default 90) after the session's last activity |
 
 A session that the plugin stopped warming to make room for another one keeps its `warm` deadline, but the log shows it
-with scope `root`. It can also start later than its deadline (see [Limits](#limits)).
+with scope `root`. Compactions of root sessions share a queue, so they can start later than the times in the table (see
+[Limits](#limits)).
 
 Each compaction waits until the session is idle. The plugin drops the compaction if the session has new activity in the
 meantime. If the session went idle less than a quiet period ago, the plugin waits for the rest of that period.
@@ -184,11 +188,11 @@ The plugin uses these parts of the plugin context (`ctx`):
 | `ctx.session.hook("retry", ...)` | Stops OpenCode from retrying a failed warm |
 | `ctx.session.generate` | Sends a warm |
 | `ctx.session.compact` | Asks OpenCode to compact an idle session (`delivery: "queue"`) |
-| `ctx.session.get` | Tells root from child sessions and reads when a session went idle |
+| `ctx.session.get` | Tells root from child sessions, reads when a session went idle and which folder it is in |
 | `ctx.session.wait` | Waits until a session is idle |
 | `ctx.session.context` | Reads the session's active context to size it from the recorded token usage |
 | `ctx.model.list` | Reads the catalog (cached, refreshed every 10 minutes) |
-| `ctx.storage` (`set`, `remove`, `scan`) | Keeps idle-compaction deadlines across plugin reloads |
+| `ctx.storage` (`get`, `set`, `remove`, `scan`) | Keeps idle-compaction deadlines across plugin reloads and shows which folder's copy saved them |
 
 ## Install
 
@@ -323,7 +327,8 @@ This is a keep-alive request. Do not perform any work or use tools. Reply with e
   reply text there.
 - **Session reads.** When an idle timer reaches its size check and the session has settled, the plugin reads the
   session's active context with `ctx.session.context`, where OpenCode offers it, to size it from the recorded token
-  usage. It keeps only the resulting number.
+  usage. It keeps only the resulting number. Before each warm and at each idle check, it also reads the session's
+  record with `ctx.session.get`, to check its folder and when it went idle.
 - **Network.** The plugin makes no network call of its own. Its requests go only through OpenCode's session API.
 - **Log.** The plugin writes JSON lines to `~/.local/state/opencode/anthropic-cache.jsonl` by default. When the plugin
   creates the file, it creates it with mode 600. Each line has a time (`t`), the ID of the OpenCode process that wrote
@@ -350,19 +355,29 @@ This is a keep-alive request. Do not perform any work or use tools. Reply with e
   several folders, which then share the 16. When one more session needs warming, the plugin stops warming the one
   whose last real request is oldest. OpenCode's own warming is not affected. The dropped session keeps its compaction
   deadline: `maxIdleMinutes` after its last real request. The usual checks still apply then.
-- **Some idle compactions wait for a turn.** Two groups share one queue for all folders of the OpenCode process:
-  sessions dropped from warming, and all deadlines that the plugin restored when it loaded. The plugin sends about one
-  of their compaction requests every 32 seconds, so their deadline is the earliest time. If 60 of them are due at once
-  and take consecutive turns, the last request goes out about half an hour after the first. This makes bursts smaller.
-  It does not guarantee that you stay under a provider's rate limit: other compactions and requests do not use the
-  queue, slow checks or a pause of the host can bring two requests closer together, and so can a queue longer than 24
-  hours (2,700 turns).
+- **Idle compactions of root sessions wait for a turn.** They share one queue for all folders of the OpenCode process,
+  with turns about 32 seconds apart. Child sessions join it only when the plugin restored their deadline after a load.
+  A session that passes the checks while the next turn is free does not wait; otherwise its deadline is the earliest
+  time. The turn of a session that is used again while it waits stays unused. If 60 sessions are due at once and take
+  consecutive turns, the last request goes out about half an hour after the first.
+  This makes bursts smaller. It does not guarantee that you stay under a provider's rate limit: other compactions and
+  requests do not use the queue, slow checks or a pause of the host can bring two requests closer together, and so can
+  a queue longer than 24 hours (2,700 turns).
+- **A session that waits for its turn is no longer warmed by the plugin.** Its cache can expire before the turn comes.
+  The compaction may then read the context at the cold price. Where the savings estimate assumes a warm read (see
+  [Idle compaction](#3-idle-compaction)), it can overstate the saving.
 - **A failed check is repeated once, and only in this queue.** Before a compaction, the plugin waits until OpenCode
-  reports the session idle. If that call fails for a session in the queue and nothing changed meanwhile, the plugin
-  checks the session once more in a new turn, at least 32 seconds later. After a second failure, or a first one for a
-  session outside the queue, it plans no further retry. New activity, or a successful warm by OpenCode for a session
-  that the plugin still warms, can plan a new check. A saved deadline stays and is restored when the plugin next loads
-  for that folder, unless it is then more than 60 minutes past.
+  reports the session idle. If that call fails for a session that had to wait for a turn, was dropped from warming or
+  was restored, and nothing changed meanwhile, the plugin checks the session once more in a new turn, at least 32
+  seconds later. After a second failure, or a first one for any other session, it plans no further retry. New activity,
+  or a successful warm by OpenCode for a session that the plugin still warms, can plan a new check. A saved deadline
+  stays and is restored when the plugin next loads for that folder, unless it is then more than 60 minutes past.
+- **Sessions that move to another folder.** The copy of the plugin in the old folder keeps its planned compaction. When
+  the session is used in the new folder, the copy there makes its own plan under the usual rules. At its next idle
+  check, the old copy sees this in `ctx.storage`, drops its plan (log event `compact.moved`) and leaves the saved
+  deadline alone. If it cannot read the storage, or if the new folder does not load the plugin, the old copy
+  can still compact the session at its own deadline, even when the session was used since. A move between workspaces
+  that have the same folder path may not be detected.
 - **An unload stops the wait.** With the default settings, a session that the plugin warms reaches its deadline
   50 minutes after its last real request. OpenCode can unload its folder 60 minutes after the last durable session event
   there. If the folder is unloaded while a session waits, that session is not compacted until the

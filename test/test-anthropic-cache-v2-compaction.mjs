@@ -1,7 +1,7 @@
 // Acceptance test for idle/finish compaction and native-warming coordination in
 // index.js. OpenCode writes the summary. Offline: a fake plugin context.
 // Provider/model names are deliberately fictional: the plugin must decide from catalog data and options only.
-// Run: node scripts/test-anthropic-cache-v2-compaction.mjs
+// Run: npm test
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -59,7 +59,7 @@ function fakeStorage(pageSize = 2) {
 
 // Separate module instances, loaded up front: an import inside a case would eat its timing margins.
 const spares = [];
-for (let i = 0; i < 128; i++) spares.push((await import(`../index.js?${i}`)).default);
+for (let i = 0; i < 320; i++) spares.push((await import(`../index.js?${i}`)).default);
 const copy = () => spares.pop() ?? assert.fail("load more module instances");
 // The next free paced slot is shared by all module copies: each case starts with a free one, like a new process.
 const PACE = Symbol.for("anthropic-cache.pace");
@@ -951,7 +951,9 @@ const compactionEvent = (sessionID, model, b) => ({ ...contextEvent(sessionID, m
     assert.equal(storage.map.has("idle/ex-root"), false, "excluded root deadline not persisted");
     assert.equal(storage.map.has("idle/ex-warm"), false, "excluded warm deadline not persisted");
     assert.equal(storage.map.has("idle/ok-root"), true, "non-excluded root deadline persisted");
-    await sleep(7 * U);
+    await until(() => h.compacted.length > 0); // ok-root, at 2U
+    delete globalThis[PACE]; // as if the 32 s gap had passed: ok-warm's final tick (5U) finds the slot free
+    await sleep(5 * U);
     h.cleanup();
     assert.ok(h.generated.some((g) => g.sessionID === "ex-warm"), "excluded warm session still gets keep-warm replay");
     const ids = h.compacted.map((c) => c.sessionID).sort();
@@ -1026,6 +1028,7 @@ function fakeCore() {
     await until(() => h1.compacted.length > 0, 1000);
     assert.equal(h1.compacted.length, 1, "first process compacted");
     if (delivered) for (const id of core.items.keys()) core.delivered.add(id);
+    delete globalThis[PACE]; // the second process has its own slot
     release();
     await until(() => h2.compacted.length > 0, 1000);
     assert.equal(h2.compacted.length, 1, "second process fired the same deadline");
@@ -1091,6 +1094,7 @@ function fakeCore() {
     // the compaction ran: the context is now the compaction, then what came after; time.idle moved on
     core.messages = [summary, ...after];
     idleB = Date.now() - 1000;
+    delete globalThis[PACE]; // the second process has its own slot
     release();
     if (calls) await until(() => h2.compacted.length > 0);
     else await sleep(120);
@@ -1576,8 +1580,8 @@ function fakeCore() {
   }
 }
 
-// 15. Compactions of evicted sessions and of restored entries are admitted one per 32 s in the whole
-//     process. Simulated time (timers and Date.now), so no minute is waited.
+// 15. Compactions of evicted sessions and of restored entries (and of ordinary root and warmed ones, section 17) are
+//     admitted one per 32 s in the whole process. Simulated time (timers and Date.now), so no minute is waited.
 //     16. (inside, same clock) Activity during the warm final tick's reads, and a failed wait.
 {
   // Timers fire 1 ms early, as Node's can by the wall clock. `advance` runs them in order and lets each one's work finish.
@@ -1665,7 +1669,7 @@ function fakeCore() {
   });
 
   // (b) restored overdue entries in two instances; a restored one that comes due meanwhile queues behind them;
-  //     (f) an ordinary timer is not delayed
+  //     (f) an ordinary root timer queues behind them too
   await paced(async ({ clock, open, save, seen }) => {
     for (const [id, directory] of [["a1", "/a"], ["a2", "/a"], ["b1", "/b"], ["b2", "/b"]]) await save(id, directory, -1000);
     await save("future", "/a", 90_000);
@@ -1675,7 +1679,7 @@ function fakeCore() {
     assert.deepEqual(seen(), [["a1", 0]], "overdue entries do not start together");
     await turn(a, "live", "omni/router-gpt", big()); // ordinary root timer, 30 s from now
     await clock.advance(5 * MIN);
-    assert.deepEqual(seen(), [["a1", 0], ["live", 31], ["a2", 32], ["b1", 64], ["b2", 96], ["future", 128]]);
+    assert.deepEqual(seen(), [["a1", 0], ["a2", 32], ["b1", 64], ["b2", 96], ["live", 128], ["future", 160]]);
   });
 
   // (c) busy at the first check, or at its slot: the re-armed check does not share a slot with another
@@ -1690,7 +1694,7 @@ function fakeCore() {
   });
 
   // (d) new activity or a compaction while waiting cancels the wait; the others still are compacted, and the new
-  //     activity's ordinary timer is not paced
+  //     activity's ordinary timer queues behind them
   await paced(async ({ clock, open, save, seen }) => {
     for (const id of ["d1", "d2", "d3", "d4"]) await save(id, "/a", -1000);
     const h = await open("/a", { idleCompactMinutes: 0.5 });
@@ -1698,7 +1702,7 @@ function fakeCore() {
     await h.hooks.context(contextEvent("d2", "omni/router-gpt", big()));
     await h.hooks.compaction(compactionEvent("d3", "omni/router-gpt", body(10)));
     await clock.advance(10 * MIN);
-    assert.deepEqual(seen(), [["d1", 0], ["d2", 40], ["d4", 96]]);
+    assert.deepEqual(seen(), [["d1", 0], ["d4", 96], ["d2", 128]]);
   });
 
   // (e) unload while waiting keeps the persisted entry and does not compact
@@ -1904,7 +1908,7 @@ function fakeCore() {
     });
   }
 
-  // not paced (an ordinary root timer): a failed wait is not retried
+  // an ordinary root timer that fails at its deadline, before it has a slot: not retried
   await paced(async ({ clock, open, seen }) => {
     const h = await open("/a", { idleCompactMinutes: 0.5 }, { waitFor: () => { throw new Error("wait unavailable"); } });
     await turn(h, "u1", "omni/router-gpt", big());
@@ -1913,6 +1917,430 @@ function fakeCore() {
     assert.equal(h.waits.length, 1);
     assert.equal(clock.pending(), 0);
   });
+
+  // 17. Ordinary idle compactions of root and warmed sessions take slots too. Both kinds fall due 10 min after their
+  //     request here: the warmed final tick (`maxIdleMinutes`, before the first warm at 55) and the root timer.
+  const due10 = { maxIdleMinutes: 10, idleCompactMinutes: 10, childIdleSeconds: 600 };
+  const kinds = [
+    ["root", "omni/router-gpt", big],
+    ["warmed", "acme/messages-pro", () => body(150_000)],
+  ];
+  const send = ([, model, b], h, id) => turn(h, id, model, b());
+  const [root, warmed] = kinds;
+
+  // (a) both kinds in two folders (one module copy each), due at once: 32 s apart, each once; a child is not queued
+  await paced(async ({ clock, open, seen }) => {
+    const a = await open("/a", due10, { plug: copy(), parents: { kid: "ra1" } }), b = await open("/b", due10, { plug: copy() });
+    for (const [kind, h, id] of [[root, a, "ra1"], [warmed, a, "wa1"], [root, a, "ra2"], [warmed, a, "wa2"], [root, b, "rb1"], [warmed, b, "wb1"]]) await send(kind, h, id);
+    await turn(a, "kid", "acme/messages-pro", big(), { "x-parent-session-id": "ra1" });
+    await clock.advance(10 * MIN - 1000);
+    assert.deepEqual(seen(), [], "nothing before the deadline");
+    await clock.advance(20 * MIN);
+    const queued = seen().filter(([id]) => id !== "kid");
+    assert.deepEqual(queued.map(([, at]) => at), [600, 632, 664, 696, 728, 760], "one start per 32 s across kinds and folders");
+    assert.deepEqual(queued.map(([id]) => id).sort(), ["ra1", "ra2", "rb1", "wa1", "wa2", "wb1"], "each compacted once");
+    assert.deepEqual(seen().filter(([id]) => id === "kid"), [["kid", 600]], "a child session is not queued");
+    assert.equal(a.generated.length + b.generated.length, 0, "no keep-warm request while waiting");
+    assert.equal(clock.pending(), 0);
+  });
+
+  // (b) a session due alone starts at its deadline, also 40 s after another one
+  for (const kind of kinds) {
+    await paced(async ({ clock, open, seen, raw }) => {
+      const h = await open("/a", { ...due10, debug: true });
+      await send(kind, h, "s1");
+      await clock.advance(40_000);
+      await send(kind, h, "s2");
+      await clock.advance(30 * MIN);
+      assert.deepEqual(seen(), [["s1", 600], ["s2", 640]], kind[0]);
+      assert.ok(raw()[0] <= 10 * MIN && raw()[1] <= 10 * MIN + 40_000, `${kind[0]}: not after its deadline`);
+      assert.doesNotMatch(h.log(), /waiting for its slot/);
+    });
+  }
+
+  // (c) x2 waits for its slot at 632 s; activity at 610 s cancels the wait, and only the new activity's deadline counts
+  for (const kind of kinds) {
+    const [what, model, b] = kind;
+    for (const [name, cancel, again] of [
+      ["a request", (h) => send(kind, h, "x2"), true],
+      ["a context event without a request", (h) => h.hooks.context(contextEvent("x2", model, b())), true],
+      ["a compaction", (h) => h.hooks.compaction(compactionEvent("x2", model, body(10))), false],
+      ["unload", (h) => h.cleanup(), false],
+    ]) {
+      await paced(async ({ clock, storage, open, seen }) => {
+        const h = await open("/a", due10);
+        await send(kind, h, "x1");
+        await send(kind, h, "x2");
+        await clock.advance(10 * MIN + 10_000);
+        assert.deepEqual(seen(), [["x1", 600]], `${what}, ${name}: x2 waits`);
+        await cancel(h);
+        await clock.advance(60 * MIN);
+        assert.deepEqual(seen(), again ? [["x1", 600], ["x2", 1210]] : [["x1", 600]], `${what}, ${name}`);
+        assert.equal(storage.map.has("idle/x2"), name === "unload", `${what}, ${name}: saved deadline`);
+        assert.equal(h.generated.length, 0);
+        assert.equal(clock.pending(), 0);
+      });
+    }
+  }
+
+  // (d) a native warm succeeds while w2's final tick waits: sent before the wait, during it, or while the tick was still
+  //     held in `session.wait` (which arms a second final tick). Neither a second nor a lost compaction.
+  for (const when of ["before the wait", "during the wait", "while the tick is held"]) {
+    await paced(async ({ clock, open, seen }) => {
+      let release;
+      const held = when === "while the tick is held" ? new Promise((r) => { release = r; }) : undefined;
+      // `time.idle` long ago: a held wait must not read as a busy session
+      const h = await open("/a", due10, { waitFor: (id) => (id === "w2" ? held : undefined), idleAt: { w2: () => clock.start - MIN } });
+      await send(warmed, h, "w1");
+      await send(warmed, h, "w2");
+      const nb = body(150_000); nb.messages.push({ role: "user", content: [{ type: "text", text: NATIVE }] });
+      const native = async () => {
+        const e = { sessionID: "w2", kind: "generate", model: ref("acme/messages-pro"), request: req(nb) };
+        await h.hooks["http.request"](e);
+        return () => h.hooks["http.response"]({ ...e, response: new Response("{}", { status: 200 }) });
+      };
+      await clock.advance(10 * MIN - 5000);
+      let respond = when === "before the wait" ? await native() : undefined;
+      await clock.advance(15_000);
+      assert.deepEqual(seen(), [["w1", 600]], `${when}: w2 waits`);
+      respond ??= await native();
+      await respond();
+      await clock.advance(1000);
+      if (held) assert.equal(h.waits.filter((id) => id === "w2").length, 2, "two final ticks are waiting");
+      release?.();
+      await clock.advance(60 * MIN);
+      assert.deepEqual(seen(), [["w1", 600], ["w2", 632]], when);
+      assert.equal(h.generated.length, 0, `${when}: no keep-warm request`);
+      assert.equal(clock.pending(), 0);
+    });
+  }
+
+  // (e) 16 newer warmed sessions arrive while w2 waits: compacted once, at its slot
+  await paced(async ({ clock, open, seen }) => {
+    const h = await open("/a", due10);
+    await send(warmed, h, "w1");
+    await send(warmed, h, "w2");
+    await clock.advance(10 * MIN + 10_000);
+    for (let i = 0; i < 16; i++) await turn(h, `filler-${i}`, "acme/messages-pro", body(10));
+    await clock.advance(60 * MIN);
+    assert.deepEqual(seen(), [["w1", 600], ["w2", 632]]);
+    assert.equal(h.generated.length, 0);
+  });
+
+  // at its slot: a failed wait is retried once (one gap later); a session that ran again meanwhile waits a quiet period
+  for (const kind of kinds) {
+    await paced(async ({ clock, open, seen }) => {
+      let fails = 1;
+      const h = await open("/a", due10, { waitFor: (id) => { if (id === "x2" && clock.at() > 10 * MIN + 10_000 && fails-- > 0) throw new Error("wait unavailable"); } });
+      await send(kind, h, "x1");
+      await send(kind, h, "x2");
+      await clock.advance(30 * MIN);
+      assert.deepEqual(seen(), [["x1", 600], ["x2", 664]], `${kind[0]}: failed wait at the slot`);
+    });
+    await paced(async ({ clock, open, seen }) => {
+      const h = await open("/a", due10, { idleAt: { x2: () => clock.start + (clock.at() < 10 * MIN + 10_000 ? -60 * MIN : 10 * MIN + 20_000) } });
+      await send(kind, h, "x1");
+      await send(kind, h, "x2");
+      await clock.advance(60 * MIN);
+      assert.deepEqual(seen(), [["x1", 600], ["x2", 1220]], `${kind[0]}: busy at the slot`);
+      assert.equal(h.generated.length, 0);
+    });
+  }
+
+  // 18. A session moved to another folder. One module copy per folder, shared storage. `move` changes what
+  //     `session.get` reports, a later step runs in the new folder's copy, and a compaction's hook goes to the copy of the
+  //     folder the session is in, as core runs it there. `calls`: [session, folder of the copy that asked, seconds].
+  const moving = (run) => paced(async ({ clock, storage, open, save }) => {
+    const where = {}, copies = {}, calls = [];
+    const folder = async (directory, options = {}, flags = {}) => {
+      const h = await open(directory, options, { plug: copy(), compactFn: async ({ sessionID }) => {
+        calls.push([sessionID, directory, Math.round(clock.at() / 1000)]);
+        await copies[where[sessionID] ?? "/a"]?.hooks.compaction(compactionEvent(sessionID, "omni/router-gpt", body(10)));
+        return {};
+      }, ...flags });
+      const get = h.ctx.session.get;
+      h.ctx.session.get = async (input) => ({ ...(await get(input)), location: { directory: where[input.sessionID] ?? "/a" } });
+      return (copies[directory] = h);
+    };
+    const record = (id) => storage.map.get(`idle/${id}`);
+    await run({ clock, storage, folder, save, calls, record, move: (id, to) => { where[id] = to; } });
+  });
+  const small = () => body(10);
+
+  for (const kind of kinds) {
+    const [what, model, b] = kind;
+    // moved, no step since: the old copy compacts once, at its deadline, as before
+    await moving(async ({ clock, folder, calls, record, move }) => {
+      const a = await folder("/a", due10);
+      await folder("/b", due10);
+      await send(kind, a, "m");
+      move("m", "/b");
+      await clock.advance(30 * MIN);
+      assert.deepEqual(calls, [["m", "/a", 600]], `${what}, moved and not used`);
+      assert.equal(record("m"), undefined);
+      assert.doesNotMatch(a.log(), /"compact\.moved"/);
+      assert.equal(clock.pending(), 0);
+    });
+    // moved and used again: only the new copy compacts, at its own deadline, and its record survives the old one
+    await moving(async ({ clock, folder, calls, record, move }) => {
+      const a = await folder("/a", due10), c = await folder("/b", due10);
+      await send(kind, a, "m");
+      move("m", "/b");
+      await clock.advance(MIN);
+      await send(kind, c, "m");
+      await clock.advance(9 * MIN + 1000);
+      assert.deepEqual(calls, [], `${what}, moved and used: nothing at the old deadline`);
+      assert.deepEqual([record("m")?.dir, record("m")?.due - clock.start], ["/b", 11 * MIN], `${what}: the new record stays`);
+      assert.match(a.log(), /"compact\.moved","sessionID":"m"/);
+      await clock.advance(30 * MIN);
+      assert.deepEqual(calls, [["m", "/b", 660]], `${what}, moved and used: once, by the new copy`);
+      assert.equal(clock.pending(), 0);
+    });
+    // the new folder's step is too small to store a record: the old copy's one is gone, so it does not compact either
+    await moving(async ({ clock, folder, calls, move }) => {
+      const a = await folder("/a", due10), c = await folder("/b", due10);
+      await send(kind, a, "m");
+      move("m", "/b");
+      await turn(c, "m", model, small());
+      await clock.advance(30 * MIN);
+      assert.deepEqual(calls, [], `${what}, moved, small step in the new folder`);
+      assert.match(a.log(), /"compact\.moved"/);
+    });
+    // the new copy compacts first: the old one finds its record gone
+    await moving(async ({ clock, folder, calls, move }) => {
+      const a = await folder("/a", due10), c = await folder("/b", { maxIdleMinutes: 5, idleCompactMinutes: 5 });
+      await send(kind, a, "m");
+      move("m", "/b");
+      await send(kind, c, "m");
+      await clock.advance(30 * MIN);
+      assert.deepEqual(calls, [["m", "/b", 300]], `${what}, new copy first: one compaction`);
+    });
+    // moved away, used there, and moved back without a step: the record still says who has it
+    await moving(async ({ clock, folder, calls, move }) => {
+      const a = await folder("/a", due10), c = await folder("/b", due10);
+      await send(kind, a, "m");
+      move("m", "/b");
+      await clock.advance(MIN);
+      await send(kind, c, "m");
+      await clock.advance(MIN);
+      move("m", "/a");
+      await clock.advance(30 * MIN);
+      assert.deepEqual(calls, [["m", "/b", 660]], `${what}, moved back unused: once, by the copy of the last step`);
+    });
+    // moved during a running turn that goes on in the new folder: both timers fire while it is still busy
+    await moving(async ({ clock, folder, calls, record, move }) => {
+      let release, idle;
+      const held = new Promise((r) => { release = r; });
+      const flags = { waitFor: () => held, idleAt: { m: () => idle } };
+      const a = await folder("/a", due10, flags), c = await folder("/b", due10, flags);
+      await send(kind, a, "m");
+      await clock.advance(1000);
+      move("m", "/b");
+      await send(kind, c, "m");
+      await clock.advance(11 * MIN - 1000);
+      assert.deepEqual(calls, [], `${what}, running turn: nothing while busy`);
+      idle = clock.start + 11 * MIN;
+      release();
+      await clock.advance(1000);
+      assert.equal(record("m")?.dir, "/b", `${what}, running turn: the old copy did not overwrite the record`);
+      await clock.advance(30 * MIN);
+      assert.deepEqual(calls, [["m", "/b", 1260]], `${what}, running turn: once, by the new copy, a quiet period after idle`);
+    });
+    // moved while waiting for its slot (632 s)
+    for (const used of [false, true]) {
+      await moving(async ({ clock, folder, calls, move }) => {
+        const a = await folder("/a", due10), c = await folder("/b", due10);
+        await send(kind, a, "x1");
+        await send(kind, a, "x2");
+        await clock.advance(10 * MIN + 10_000);
+        move("x2", "/b");
+        if (used) await send(kind, c, "x2");
+        await clock.advance(60 * MIN);
+        assert.deepEqual(calls, [["x1", "/a", 600], used ? ["x2", "/b", 1210] : ["x2", "/a", 632]],
+          `${what}, moved while waiting${used ? " and used" : ""}`);
+        assert.equal(clock.pending(), 0);
+      });
+    }
+    // not moved, the folder only spelled differently and `workspaceID` null: no change, no delay
+    await moving(async ({ clock, folder, calls }) => {
+      const a = await folder("/a", { ...due10, warmAfterMinutes: 4 });
+      const get = a.ctx.session.get;
+      a.ctx.session.get = async (input) => ({ ...(await get(input)), location: { directory: "/a/", workspaceID: null } });
+      await send(kind, a, "m");
+      await clock.advance(30 * MIN);
+      assert.deepEqual(calls, [["m", "/a", 600]], `${what}, same folder, other spelling`);
+      assert.equal(a.generated.length, what === "warmed" ? 2 : 0, `${what}, same folder: warmed as before`);
+      assert.doesNotMatch(a.log(), /"compact\.moved"|"warm\.stop"/);
+    });
+    // not moved, a workspace folder: the plugin API's `session.get` carries no `workspaceID`, the copy's location does
+    await moving(async ({ clock, folder, calls }) => {
+      const a = await folder("/a", { ...due10, warmAfterMinutes: 4 }, { location: { directory: "/a", workspaceID: "ws1" } });
+      await send(kind, a, "m");
+      await clock.advance(30 * MIN);
+      assert.deepEqual(calls, [["m", "/a", 600]], `${what}, workspace folder`);
+      assert.equal(a.generated.length, what === "warmed" ? 2 : 0, `${what}, workspace folder: warmed as before`);
+      assert.doesNotMatch(a.log(), /"compact\.moved"|"warm\.stop"/);
+    });
+    // the storage read fails: compacted as before, moved or not
+    for (const to of [undefined, "/b"]) {
+      await moving(async ({ clock, storage, folder, calls, move }) => {
+        const a = await folder("/a", { ...due10, warmAfterMinutes: 4 });
+        await folder("/b", due10);
+        storage.get = async () => { throw new Error("storage unreadable"); };
+        await send(kind, a, "m");
+        if (to) move("m", to);
+        await clock.advance(30 * MIN);
+        assert.deepEqual(calls, [["m", "/a", 600]], `${what}, storage read fails, ${to ? "moved" : "not moved"}`);
+        assert.equal(a.generated.length, what === "warmed" && !to ? 2 : 0, `${what}, storage read fails: keep-warm requests`);
+      });
+    }
+    // no storage: nothing to tell a takeover by, so compacted as before
+    await moving(async ({ clock, folder, calls, move }) => {
+      const a = await folder("/a", due10, { storage: undefined });
+      await send(kind, a, "m");
+      move("m", "/b");
+      await clock.advance(30 * MIN);
+      assert.deepEqual(calls, [["m", "/a", 600]], `${what}, no storage`);
+    });
+  }
+
+  // a restored entry counts as this copy's own record: gone after a step elsewhere means taken over
+  await moving(async ({ clock, folder, save, calls, move }) => {
+    await save("r", "/a", 90_000);
+    await folder("/a", due10);
+    const c = await folder("/b", due10);
+    await clock.advance(1000);
+    move("r", "/b");
+    await turn(c, "r", "omni/router-gpt", small());
+    await clock.advance(30 * MIN);
+    assert.deepEqual(calls, [], "restored, then used elsewhere");
+  });
+
+  // the old copy's own "not worth it" drop (here: its context read shows a compacted history) keeps the new record
+  await moving(async ({ clock, folder, calls, record, move }) => {
+    const a = await folder("/a", due10, { contextFn: async () => [{ type: "compaction", status: "completed" }] });
+    const c = await folder("/b", due10);
+    await turn(a, "m", "omni/router-gpt", big());
+    move("m", "/b");
+    await clock.advance(MIN);
+    await turn(c, "m", "omni/router-gpt", big());
+    await clock.advance(9 * MIN + 1000);
+    assert.equal(record("m")?.dir, "/b", "the old copy's drop leaves another folder's record");
+    await clock.advance(30 * MIN);
+    assert.deepEqual(calls, [["m", "/b", 660]], "old copy's drop: once, by the new copy");
+  });
+
+  // a warmed session that moved: the old copy sends no carrier (ticks at 4 and 8 min) and keeps the compaction
+  const warm10 = { maxIdleMinutes: 10, warmAfterMinutes: 4 };
+  const [, warmedModel, warmedBody] = warmed;
+  await moving(async ({ clock, folder, calls, move }) => {
+    const a = await folder("/a", warm10);
+    await folder("/b", warm10);
+    await send(warmed, a, "m");
+    await clock.advance(MIN);
+    move("m", "/b");
+    await clock.advance(30 * MIN);
+    assert.equal(a.generated.length, 0, "moved: no keep-warm request from the old folder");
+    assert.match(a.log(), /"warm\.stop","sessionID":"m","reason":"moved"/);
+    assert.deepEqual(calls, [["m", "/a", 600]], "moved: compacted once, at the saved deadline");
+    assert.equal(clock.pending(), 0);
+  });
+  await moving(async ({ clock, folder, calls, move }) => {
+    const a = await folder("/a", warm10), c = await folder("/b", warm10);
+    await send(warmed, a, "m");
+    move("m", "/b");
+    await clock.advance(MIN);
+    await send(warmed, c, "m");
+    await clock.advance(30 * MIN);
+    assert.deepEqual([a.generated.length, c.generated.length], [0, 2], "moved and used: only the new folder warms");
+    assert.deepEqual(calls, [["m", "/b", 660]], "warmed, moved and used: once, by the new copy");
+  });
+  // moved back without a step: the folder matches again, the record is still the other copy's
+  await moving(async ({ clock, folder, calls, move }) => {
+    const a = await folder("/a", warm10), c = await folder("/b", warm10);
+    await send(warmed, a, "m");
+    move("m", "/b");
+    await clock.advance(MIN);
+    await send(warmed, c, "m");
+    await clock.advance(MIN);
+    move("m", "/a");
+    await clock.advance(30 * MIN);
+    assert.deepEqual([a.generated.length, c.generated.length], [0, 0], "moved back: no keep-warm request");
+    assert.deepEqual(calls, [["m", "/b", 660]], "warmed, moved back: once, by the copy of the last step");
+  });
+  // the session read fails at the warm tick: one read, no carrier, then compacted as saved
+  await moving(async ({ clock, folder, calls }) => {
+    const a = await folder("/a", warm10);
+    await send(warmed, a, "m");
+    const get = a.ctx.session.get;
+    let reads = 0;
+    a.ctx.session.get = async (input) => { if (clock.at() < 10 * MIN - 1000) { reads += 1; throw new Error("unreadable"); } return get(input); };
+    await clock.advance(30 * MIN);
+    assert.deepEqual([reads, a.generated.length], [1, 0], "session read fails: no paid request, no further tick");
+    assert.match(a.log(), /"warm\.stop","sessionID":"m","reason":"session read failed"/);
+    assert.deepEqual(calls, [["m", "/a", 600]]);
+    assert.equal(clock.pending(), 0);
+  });
+  // a session read that keeps failing does not stop an ordinary compaction
+  await moving(async ({ clock, folder, calls }) => {
+    const a = await folder("/a", due10);
+    a.ctx.session.get = async () => { throw new Error("unreadable"); };
+    await turn(a, "m", "omni/router-gpt", big());
+    await clock.advance(30 * MIN);
+    assert.deepEqual(calls, [["m", "/a", 600]], "session read fails at the idle check: as before");
+  });
+  // activity while the warm tick's session read is held: the stale tick sends nothing
+  for (const [name, act, carriers] of [
+    ["a request", (a) => send(warmed, a, "m"), 2],
+    ["a context event without a request", (a) => a.hooks.context(contextEvent("m", warmedModel, warmedBody())), 0],
+    ["a compaction", (a) => a.hooks.compaction(compactionEvent("m", warmedModel, body(10))), 0],
+  ]) {
+    await moving(async ({ clock, folder, calls }) => {
+      const a = await folder("/a", { ...warm10, idleCompactMinutes: 10 });
+      await send(warmed, a, "m");
+      const get = a.ctx.session.get;
+      let release;
+      const held = new Promise((r) => { release = r; });
+      a.ctx.session.get = async (input) => { await held; return get(input); };
+      await clock.advance(4 * MIN);
+      a.ctx.session.get = get;
+      await act(a);
+      release();
+      await clock.advance(1000);
+      assert.equal(a.generated.length, 0, `${name} during the read: no carrier from the old tick`);
+      await clock.advance(60 * MIN);
+      assert.equal(a.generated.length, carriers, name);
+      assert.equal(calls.length, name === "a compaction" ? 0 : 1, `${name}: compaction`);
+    });
+  }
+
+  // 19. The warm final tick (600 s) finds the session busy and re-arms (idle at 595 s, so 1195 s). What happens
+  //     at 700 s must not leave the session without a compaction.
+  for (const [name, then, want] of [
+    ["nothing", () => {}, 1195],
+    ["a context event without a request", (h) => h.hooks.context(contextEvent("w", warmedModel, warmedBody())), 1300],
+    ["a request", (h) => send(warmed, h, "w"), 1300],
+    ["a native warm", async (h) => {
+      const nb = warmedBody(); nb.messages.push({ role: "user", content: [{ type: "text", text: NATIVE }] });
+      const e = { sessionID: "w", kind: "generate", model: ref(warmedModel), request: req(nb) };
+      await h.hooks["http.request"](e);
+      await h.hooks["http.response"]({ ...e, response: new Response("{}", { status: 200 }) });
+    }, 1195],
+    ["16 newer warmed sessions", async (h) => { for (let i = 0; i < 16; i++) await turn(h, `filler-${i}`, warmedModel, body(10)); }, 1195],
+  ]) {
+    await paced(async ({ clock, storage, open, seen }) => {
+      const h = await open("/a", due10, { idleAt: { w: () => clock.start + 595_000 } });
+      await send(warmed, h, "w");
+      await clock.advance(700_000);
+      assert.deepEqual(seen(), [], "busy at the final tick");
+      await then(h);
+      await clock.advance(60 * MIN);
+      assert.deepEqual(seen(), [["w", want]], `busy final tick, then ${name}`);
+      assert.equal(storage.map.has("idle/w"), false);
+      assert.equal(h.generated.length, 0);
+      assert.equal(clock.pending(), 0);
+    });
+  }
 }
 
 rmSync(dir, { recursive: true, force: true });
